@@ -1,3 +1,6 @@
+import os
+print(f"Running file: {os.path.abspath(__file__)}")
+print("Version: MOE_THREE_QUESTIONS_V2")
 import discord
 from discord.ext import commands
 import aiohttp
