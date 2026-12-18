@@ -6,33 +6,25 @@ import pandas as pd
 import numpy as np
 import ta
 import asyncio
-import json
 import os
 import warnings
 import tempfile
-import xml.etree.ElementTree as ET
 from collections import defaultdict
 from datetime import datetime, timedelta
 import motor.motor_asyncio
 import yfinance as yf
 
-# Alpaca imports
 from alpaca.data.historical import StockHistoricalDataClient, CryptoHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, CryptoBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
-# Charting libraries
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-import matplotlib.cm as cm
 import matplotlib.colors as mcolors
 import mplfinance as mpf
 import io
-
-# Finviz integration
-from finvizfinance.screener.overview import Overview
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, message="All-NaN slice encountered")
 
@@ -42,18 +34,12 @@ TWELVEDATA_API_KEY = os.getenv('TWELVEDATA_API_KEY')
 DISCORD_TOKEN = os.getenv('DISCORD_TOKEN')
 MONGODB_URI = os.getenv('MONGODB_URI')
 PORT = int(os.getenv('PORT', 10000))
-NEWSAPI_KEY = os.getenv('NEWSAPI_KEY')
-MARKETAUX_API_KEY = os.getenv('MARKETAUX_API_KEY')
-
-# Alpaca keys
 ALPACA_API_KEY = os.getenv('ALPACA_API_KEY')
 ALPACA_SECRET_KEY = os.getenv('ALPACA_SECRET_KEY')
 
-# MongoDB setup
 client = motor.motor_asyncio.AsyncIOMotorClient(MONGODB_URI)
 db = client['trading_bot']
 watchlist_collection = db['watchlist']
-trades_collection = db['trades']
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -64,13 +50,8 @@ last_command_time = {}
 user_busy = {}
 cancellation_flags = {}
 
-# ====================
-# CACHE SETUP
-# ====================
 data_cache = {}
 CACHE_DURATION = timedelta(minutes=10)
-
-world_news_cache = {"data": None, "expiry": datetime.min}
 
 # ====================
 # RATE LIMITERS
@@ -114,16 +95,13 @@ async def start_web_server():
     print(f"✅ Web server running on port {PORT}")
 
 # ====================
-# WATCHLIST FUNCTIONS (MongoDB)
+# WATCHLIST FUNCTIONS
 # ====================
 async def load_watchlist():
     try:
         doc = await watchlist_collection.find_one({'_id': 'main'})
         if doc:
-            return {
-                "stocks": doc.get('stocks', []),
-                "crypto": doc.get('crypto', [])
-            }
+            return {"stocks": doc.get('stocks', []), "crypto": doc.get('crypto', [])}
         else:
             default = {
                 "_id": "main",
@@ -134,10 +112,8 @@ async def load_watchlist():
             return default
     except Exception as e:
         print(f"❌ Error loading watchlist: {e}")
-        return {
-            "stocks": ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "VUG", "QUBT", "TSLA", "LYFT", "NFLX", "ORCL", "UBER", "HOOD", "SOFI", "SPY", "NIO", "PLTR", "GRAB", "LMT", "MARA", "SOUN", "APLD", "CLSK", "OPEN", "ASML", "RIOT", "AAL", "F", "FCEL"],
-            "crypto": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "DOGE/USD", "PEPE/USD", "LINK/USD"]
-        }
+        return {"stocks": ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "VUG", "QUBT", "TSLA", "LYFT", "NFLX", "ORCL", "UBER", "HOOD", "SOFI", "SPY", "NIO", "PLTR", "GRAB", "LMT", "MARA", "SOUN", "APLD", "CLSK", "OPEN", "ASML", "RIOT", "AAL", "F", "FCEL"],
+                "crypto": ["BTC/USD", "ETH/USD", "SOL/USD", "XRP/USD", "DOGE/USD", "PEPE/USD", "LINK/USD"]}
 
 async def save_watchlist(watchlist):
     try:
@@ -165,9 +141,6 @@ def normalize_symbol(symbol):
         return symbol
     return symbol
 
-# ====================
-# TRADINGVIEW WEB LINK
-# ====================
 def get_tradingview_web_link(symbol):
     if '/' in symbol:
         base = symbol.split('/')[0]
@@ -176,21 +149,16 @@ def get_tradingview_web_link(symbol):
     else:
         exchange = "NASDAQ"
         tv_symbol = f"{exchange}:{symbol}"
-    web_url = f"https://www.tradingview.com/chart/?symbol={tv_symbol}"
-    return web_url
+    return f"https://www.tradingview.com/chart/?symbol={tv_symbol}"
 
 # ====================
-# DATA FETCHING FUNCTIONS
+# DATA FETCHING
 # ====================
 async def fetch_finnhub(symbol, timeframe):
-    resolution_map = {
-        '5min': '5', '15min': '15', '30min': '30',
-        '1h': '60', '4h': '240', 'daily': 'D', 'weekly': 'W'
-    }
+    resolution_map = {'5min': '5', '15min': '15', '30min': '30', '1h': '60', '4h': '240', 'daily': 'D', 'weekly': 'W'}
     resolution = resolution_map.get(timeframe)
     if not resolution:
         return None
-
     url = "https://finnhub.io/api/v1/stock/candle"
     params = {
         'symbol': symbol, 'resolution': resolution,
@@ -216,10 +184,7 @@ async def fetch_finnhub(symbol, timeframe):
         return None
 
 async def fetch_twelvedata(symbol, timeframe):
-    interval_map = {
-        '5min': '5min', '15min': '15min', '30min': '30min',
-        '1h': '1h', '4h': '4h', 'daily': '1day', 'weekly': '1week'
-    }
+    interval_map = {'5min': '5min', '15min': '15min', '30min': '30min', '1h': '1h', '4h': '4h', 'daily': '1day', 'weekly': '1week'}
     interval = interval_map.get(timeframe)
     if not interval:
         return None
@@ -268,39 +233,6 @@ async def fetch_coingecko_ohlc(symbol, timeframe):
                 df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
                 df.set_index('timestamp', inplace=True)
                 df['volume'] = np.nan
-                return df
-    except Exception:
-        return None
-
-async def fetch_coingecko_price(symbol):
-    base = symbol.split('/')[0].lower()
-    coin_map = {'btc': 'bitcoin', 'eth': 'ethereum', 'sol': 'solana', 'xrp': 'ripple', 'doge': 'dogecoin',
-                'pepe': 'pepecoin', 'ada': 'cardano', 'dot': 'polkadot', 'link': 'chainlink'}
-    coin_id = coin_map.get(base)
-    if not coin_id:
-        return None
-    url = "https://api.coingecko.com/api/v3/simple/price"
-    params = {'ids': coin_id, 'vs_currencies': 'usd'}
-    await coingecko_limiter.wait_if_needed()
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                price = data.get(coin_id, {}).get('usd')
-                if price is None:
-                    return None
-                np.random.seed(42)
-                dates = pd.date_range(end=datetime.now(), periods=200, freq='H')
-                close_prices = price * (1 + np.random.normal(0, 0.01, 200).cumsum() * 0.01)
-                open_prices = close_prices * 0.99
-                high_prices = close_prices * 1.02
-                low_prices = close_prices * 0.98
-                volumes = np.abs(np.random.normal(1e6, 2e5, 200))
-                df = pd.DataFrame({'timestamp': dates, 'open': open_prices, 'high': high_prices,
-                                   'low': low_prices, 'close': close_prices, 'volume': volumes})
-                df.set_index('timestamp', inplace=True)
                 return df
     except Exception:
         return None
@@ -363,57 +295,9 @@ async def fetch_ohlcv(symbol, timeframe):
                     print(f"Alpaca crypto fetch failed: {e}")
         if df is None:
             df = await fetch_coingecko_ohlc(symbol, timeframe)
-        if df is None:
-            df = await fetch_coingecko_price(symbol)
     if df is not None and not df.empty:
         data_cache[cache_key] = (df, now + CACHE_DURATION)
     return df
-
-# ====================
-# NEWS FETCHING FUNCTIONS
-# ====================
-async def fetch_finnhub_news(symbol):
-    url = "https://finnhub.io/api/v1/company-news"
-    params = {'symbol': symbol,
-              'from': (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d'),
-              'to': datetime.now().strftime('%Y-%m-%d'), 'token': FINNHUB_API_KEY}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                return data if isinstance(data, list) else None
-    except Exception:
-        return None
-
-async def fetch_finnhub_general_news():
-    url = "https://finnhub.io/api/v1/news"
-    params = {'category': 'general', 'token': FINNHUB_API_KEY}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                return data if isinstance(data, list) else None
-    except Exception:
-        return None
-
-async def fetch_newsapi_top_headlines(country='us'):
-    if not NEWSAPI_KEY:
-        return None
-    url = "https://newsapi.org/v2/top-headlines"
-    params = {'apiKey': NEWSAPI_KEY, 'language': 'en', 'country': country, 'pageSize': 10}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json()
-                return data.get('articles', []) if data.get('status') == 'ok' else None
-    except Exception:
-        return None
 
 async def fetch_analyst_ratings(symbol, limit=3):
     url = "https://finnhub.io/api/v1/stock/recommendation"
@@ -446,57 +330,8 @@ async def fetch_earnings_upcoming(symbol, days=90):
     except Exception:
         return []
 
-async def fetch_dividends_upcoming(symbol):
-    try:
-        stock = yf.Ticker(symbol)
-        dividends = stock.dividends
-        if dividends.empty:
-            return []
-        today = datetime.now().date()
-        upcoming = []
-        for date, amount in dividends.items():
-            d_date = date.date() if hasattr(date, 'date') else datetime.strptime(str(date), '%Y-%m-%d').date()
-            if d_date >= today:
-                upcoming.append({'exDate': d_date.strftime('%Y-%m-%d'), 'amount': f"{amount:.2f}", 'payDate': ''})
-        return upcoming
-    except Exception:
-        return []
-
-async def fetch_splits_upcoming(symbol):
-    try:
-        stock = yf.Ticker(symbol)
-        splits = stock.splits
-        if splits.empty:
-            return []
-        today = datetime.now().date()
-        upcoming = []
-        for date, ratio in splits.items():
-            s_date = date.date() if hasattr(date, 'date') else datetime.strptime(str(date), '%Y-%m-%d').date()
-            if s_date >= today:
-                ratio_str = f"{ratio:.0f}:1" if ratio >= 1 else f"1:{int(1/ratio)}"
-                upcoming.append({'date': s_date.strftime('%Y-%m-%d'), 'splitRatio': ratio_str})
-        return upcoming
-    except Exception:
-        return []
-
-async def fetch_economic_events(days=14):
-    if not FINNHUB_API_KEY:
-        return []
-    url = "https://finnhub.io/api/v1/calendar/economic"
-    params = {'from': datetime.now().strftime('%Y-%m-%d'),
-              'to': (datetime.now() + timedelta(days=days)).strftime('%Y-%m-%d'), 'token': FINNHUB_API_KEY}
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    return []
-                data = await resp.json()
-                return data.get('economicCalendar', [])
-    except Exception:
-        return []
-
 # ====================
-# INDICATOR CALCULATIONS
+# INDICATORS
 # ====================
 def calculate_indicators(df):
     df['ema5'] = ta.trend.ema_indicator(df['close'], window=5)
@@ -582,6 +417,137 @@ def get_rating(signals):
         return "NEUTRAL", 0xffff00
 
 # ====================
+# MOE'S THREE QUESTIONS
+# ====================
+def moe_three_questions(df, signals):
+    price = signals['price']
+    ema5, ema13, ema50 = signals['ema5'], signals['ema13'], signals['ema50']
+    q1 = price > ema5 if not pd.isna(ema5) else False
+    q2 = price > ema13 if not pd.isna(ema13) else False
+    q3 = price > ema50 if not pd.isna(ema50) else False
+    stacked = (not pd.isna(ema5) and not pd.isna(ema13) and not pd.isna(ema50)
+               and ema5 > ema13 > ema50)
+    both_above_50 = (not pd.isna(ema5) and not pd.isna(ema13) and not pd.isna(ema50)
+                     and ema5 > ema50 and ema13 > ema50)
+    lines = []
+    lines.append(f"1. Above 5 EMA?   {'🟢 YES' if q1 else '🔴 NO'}  (${ema5:.2f})" if not pd.isna(ema5) else "1. Above 5 EMA?   ⚪ N/A")
+    if q2:
+        leg = "→ bounce has legs"
+    else:
+        leg = "→ bounce may fail (rejected at 13)"
+    lines.append(f"2. Above 13 EMA?  {'🟢 YES' if q2 else '🔴 NO'}  (${ema13:.2f}) {leg}" if not pd.isna(ema13) else "2. Above 13 EMA?  ⚪ N/A")
+    if q3:
+        trend = "→ trend intact"
+    else:
+        trend = "→ trend broken (don't argue with 50)"
+    lines.append(f"3. Above 50 EMA?  {'🟢 YES' if q3 else '🔴 NO'}  (${ema50:.2f}) {trend}" if not pd.isna(ema50) else "3. Above 50 EMA?  ⚪ N/A")
+    if stacked:
+        lines.append("Stack: 5 > 13 > 50 ✅ (strongest bullish alignment)")
+    elif both_above_50:
+        lines.append("5 & 13 both above 50? 🟢 YES → strong bullish signal")
+    elif not pd.isna(ema5) and not pd.isna(ema13) and not pd.isna(ema50) and ema5 < ema13 < ema50:
+        lines.append("Stack: 5 < 13 < 50 🔴 (bearish alignment)")
+    else:
+        lines.append("Stack: mixed – no clean alignment")
+    return "\n".join(lines)
+
+# ====================
+# CHANNEL DETECTION
+# ====================
+def detect_channel(df, lookback=20):
+    if len(df) < lookback:
+        return None
+    recent = df.tail(lookback)
+    floor = recent['low'].min()
+    ceiling = recent['high'].max()
+    if ceiling <= floor:
+        return None
+    price = df['close'].iloc[-1]
+    tolerance = (ceiling - floor) * 0.02
+    floor_touches = int((recent['low'] <= floor + tolerance).sum())
+    ceiling_touches = int((recent['high'] >= ceiling - tolerance).sum())
+    pos = (price - floor) / (ceiling - floor) if ceiling > floor else 0.5
+    if pos <= 0.33:
+        zone = "LOWER THIRD → near bounce zone"
+    elif pos >= 0.67:
+        zone = "UPPER THIRD → near resistance"
+    else:
+        zone = "MIDDLE → no edge"
+    last_close = df['close'].iloc[-1]
+    broken_up = last_close > ceiling
+    broken_down = last_close < floor
+    if broken_up:
+        status = "🔴 BROKEN UP – strong candle closed above ceiling"
+    elif broken_down:
+        status = "🔴 BROKEN DOWN – strong candle closed below floor"
+    else:
+        status = "INTACT (no close outside yet)"
+    return {
+        'floor': floor, 'ceiling': ceiling,
+        'floor_touches': floor_touches, 'ceiling_touches': ceiling_touches,
+        'position': pos, 'zone': zone, 'status': status,
+        'broken_up': broken_up, 'broken_down': broken_down
+    }
+
+# ====================
+# PANIC LINE
+# ====================
+def compute_panic_line(df, signals, channel):
+    price = signals['price']
+    candidates = []
+    if channel:
+        candidates.append(('Channel floor', channel['floor']))
+    candidates.append(('20-day low', signals['support_20']))
+    swing_lows = df['low'].tail(40).nsmallest(5).values
+    for s in swing_lows:
+        candidates.append(('Recent swing low', s))
+    below = [(name, lvl) for name, lvl in candidates if lvl < price]
+    if not below:
+        return None
+    below.sort(key=lambda x: x[1], reverse=True)
+    name, level = below[0]
+    return {'price': level, 'label': name, 'timeframe': 'DAILY CLOSE'}
+
+# ====================
+# DOUBLE BOTTOM DETECTION
+# ====================
+def detect_double_bottom(df, lookback=60):
+    if len(df) < lookback:
+        return None
+    recent = df.tail(lookback)
+    lows = recent['low'].values
+    window = 5
+    swing_low_idx = []
+    for i in range(window, len(lows) - window):
+        if lows[i] == min(lows[i-window:i+window+1]):
+            swing_low_idx.append(i)
+    if len(swing_low_idx) < 2:
+        return None
+    i1, i2 = swing_low_idx[-2], swing_low_idx[-1]
+    l1, l2 = lows[i1], lows[i2]
+    if abs(l1 - l2) / l1 > 0.03:
+        return None
+    neckline = recent['high'].iloc[i1:i2+1].max()
+    price = df['close'].iloc[-1]
+    breakout = price > neckline
+    return {'first_low': l1, 'second_low': l2, 'neckline': neckline,
+            'breakout': breakout, 'near_second_low': abs(price - l2) / l2 < 0.03}
+
+# ====================
+# CLOSE VS WICK
+# ====================
+def is_candle_closed(df):
+    try:
+        last_ts = df.index[-1]
+        if hasattr(last_ts, 'date'):
+            last_date = last_ts.date()
+        else:
+            last_date = datetime.strptime(str(last_ts)[:10], '%Y-%m-%d').date()
+        return last_date < datetime.now().date()
+    except Exception:
+        return True
+
+# ====================
 # CHART GENERATION
 # ====================
 def generate_chart_image(df, symbol, timeframe):
@@ -633,207 +599,8 @@ def generate_chart_image(df, symbol, timeframe):
         print(f"Chart generation failed: {e}")
         return None
 
-def generate_zone_chart(df, symbol, zones):
-    if len(df) < 20:
-        return None
-    chart_data = df[['open', 'high', 'low', 'close', 'volume']].tail(100).copy()
-    chart_data.columns = ['Open', 'High', 'Low', 'Close', 'Volume']
-    mc = mpf.make_marketcolors(up='#26a69a', down='#ef5350', edge='white', wick='white', volume='in', inherit=True)
-    s = mpf.make_mpf_style(marketcolors=mc, gridstyle='--', y_on_right=False, facecolor='#1e1e1e',
-                           figcolor='#1e1e1e', gridcolor='#444444')
-    if zones:
-        strengths = [z['strength'] for z in zones]
-        min_s, max_s = min(strengths), max(strengths)
-        norm_strengths = [(s - min_s) / (max_s - min_s) for s in strengths] if max_s > min_s else [0.5] * len(strengths)
-        colormap = matplotlib.colormaps['RdYlGn_r']
-        line_colors = [colormap(norm) for norm in norm_strengths]
-    else:
-        line_colors = []
-    apds = []
-    for i, zone in enumerate(zones):
-        level = zone['level']
-        color = mcolors.to_hex(line_colors[i]) if line_colors else '#ffffff'
-        label = f"Demand ${level:.2f} (touches: {zone['strength']})"
-        apds.append(mpf.make_addplot([level] * len(chart_data), color=color, width=2.0, linestyle='-', label=label))
-    try:
-        fig, axes = mpf.plot(chart_data, type='candle', style=s, addplot=apds, volume=True, figsize=(12, 7),
-                             returnfig=True, title=f'\n{symbol} Demand Zones (30min)', tight_layout=True,
-                             scale_padding={'left': 0.5, 'right': 0.5, 'top': 0.5, 'bottom': 0.5})
-        if apds:
-            axes[0].legend(loc='upper left', fontsize=10, facecolor='#333333', edgecolor='white',
-                           labelcolor='white', framealpha=0.8)
-        axes[2].set_ylabel('Volume', color='white')
-        axes[2].tick_params(colors='white')
-        axes[0].tick_params(colors='white')
-        axes[0].set_facecolor('#1e1e1e')
-        axes[2].set_facecolor('#1e1e1e')
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmpfile:
-            fig.savefig(tmpfile.name, format='PNG', dpi=150, bbox_inches='tight', facecolor=s['facecolor'])
-            tmpfile.flush()
-            with open(tmpfile.name, 'rb') as f:
-                img_data = f.read()
-        os.unlink(tmpfile.name)
-        plt.close(fig)
-        return io.BytesIO(img_data)
-    except Exception as e:
-        print(f"Zone chart failed: {e}")
-        return None
-
 # ====================
-# WORLD NEWS COMMAND
-# ====================
-@bot.command(name='worldnews')
-async def world_news(ctx):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        await ctx.send("🌍 Fetching global market news with AI sentiment analysis...")
-        api_key = MARKETAUX_API_KEY
-        if not api_key:
-            await ctx.send("❌ Marketaux API key not configured.")
-            return
-        url = "https://api.marketaux.com/v1/news/all"
-        params = {'api_token': api_key, 'language': 'en', 'limit': 10, 'must_have_entities': 'true'}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    await ctx.send(f"❌ News API error: {resp.status}")
-                    return
-                data = await resp.json()
-        articles = data.get('data', [])
-        if not articles:
-            await ctx.send("No news articles found.")
-            return
-        embed = discord.Embed(title="🌍 World News – AI Market Sentiment",
-                              description="Top financial headlines from Marketaux", color=0x3498db, timestamp=datetime.now())
-        trump_post = await fetch_latest_trump_post()
-        if trump_post:
-            analysis = analyze_trump_post(trump_post['text'])
-            trump_value = (f"**Post:** {trump_post['text'][:300]}{'…' if len(trump_post['text'])>300 else ''}\n"
-                           f"**Time:** {trump_post['timestamp']}\n**Sentiment:** {analysis['sentiment']}\n"
-                           f"**TACO Probability:** {analysis['taco_probability']}\n"
-                           f"**Affected Sectors:** {analysis['affected_sectors']}\n"
-                           f"**Suggested Stocks:** {analysis['suggested_stocks']}\n"
-                           f"**Advice:** {analysis['advice']}\n[Link to post]({trump_post['url']})")
-            embed.add_field(name="🔔 @realDonaldTrump (Latest Truth)", value=trump_value, inline=False)
-        for article in articles[:8]:
-            title = article.get('title', 'No title')
-            source = article.get('source', 'Unknown')
-            published_at = article.get('published_at', '')
-            url_link = article.get('url', '')
-            entities = article.get('entities', [])
-            sentiment_score = entities[0].get('sentiment_score', 0.0) if entities else 0.0
-            sentiment_emoji = "🟢 Bullish" if sentiment_score > 0.2 else "🔴 Bearish" if sentiment_score < -0.2 else "⚪ Neutral"
-            time_ago = "recently"
-            if published_at:
-                try:
-                    pub_time = datetime.fromisoformat(published_at.replace('Z', '+00:00'))
-                    delta = datetime.now() - pub_time
-                    if delta.total_seconds() < 3600:
-                        mins = int(delta.total_seconds() / 60)
-                        time_ago = f"{mins} min ago" if mins > 0 else "just now"
-                    elif delta.total_seconds() < 86400:
-                        hours = int(delta.total_seconds() / 3600)
-                        time_ago = f"{hours} hour ago" if hours == 1 else f"{hours} hours ago"
-                    else:
-                        days = delta.days
-                        time_ago = f"{days} day ago" if days == 1 else f"{days} days ago"
-                except:
-                    pass
-            field_value = f"**Source:** {source} | {time_ago}\n**Sentiment:** {sentiment_emoji} (score: {sentiment_score:.2f})"
-            if url_link:
-                field_value += f"\n[Read more]({url_link})"
-            embed.add_field(name=f"📰 {title[:100]}{'…' if len(title)>100 else ''}", value=field_value, inline=False)
-        embed.set_footer(text="🟢 Bullish | 🔴 Bearish | ⚪ Neutral • AI-powered sentiment analysis")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
-# ENHANCED NEWS COMMAND
-# ====================
-@bot.command(name='news')
-async def stock_news_enhanced(ctx, ticker: str):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        now = datetime.now()
-        last = last_command_time.get(ctx.author.id)
-        if last and (now - last) < timedelta(seconds=5):
-            return
-        last_command_time[ctx.author.id] = now
-        symbol = ticker.upper()
-        await ctx.send(f"🔍 Gathering market intelligence for **{symbol}**...")
-        current_price = await get_stock_price(symbol)
-        prev_close = None
-        if current_price:
-            try:
-                stock = yf.Ticker(symbol)
-                hist = stock.history(period="2d")
-                if len(hist) >= 2:
-                    prev_close = hist['Close'].iloc[-2]
-            except:
-                pass
-        ratings_task = fetch_analyst_ratings(symbol, limit=3)
-        news_task = fetch_finnhub_news(symbol)
-        ratings_data, finnhub_data = await asyncio.gather(ratings_task, news_task, return_exceptions=True)
-        if isinstance(ratings_data, Exception):
-            ratings_data = None
-        if isinstance(finnhub_data, Exception):
-            finnhub_data = None
-        if not finnhub_data:
-            await ctx.send(f"❌ Could not fetch news data for {symbol}.")
-            return
-        web_url = get_tradingview_web_link(symbol)
-        tv_field = f"📊 **View on TradingView:** [Click here]({web_url})"
-        embed = discord.Embed(title=f"Latest News for {symbol}", color=0x3498db, timestamp=datetime.now())
-        if current_price:
-            embed.description = f"Current Price: **${current_price:.2f}**"
-            if prev_close:
-                change = current_price - prev_close
-                change_pct = (change / prev_close) * 100
-                arrow = "🟢" if change > 0 else "🔴" if change < 0 else "⚪"
-                embed.description += f" | {arrow} {change:+.2f} ({change_pct:+.2f}%)"
-        if ratings_data:
-            ratings_text = ""
-            for r in ratings_data[:3]:
-                period = r.get('period', '')
-                sb = r.get('strongBuy', 0)
-                b = r.get('buy', 0)
-                h = r.get('hold', 0)
-                s = r.get('sell', 0)
-                ss = r.get('strongSell', 0)
-                total = sb + b + h + s + ss
-                buys = sb + b
-                sells = s + ss
-                sentiment = "🟢" if buys > sells else "🔴" if sells > buys else "⚪"
-                if total > 0:
-                    ratings_text += f"**{period}** – {buys} Buy / {h} Hold / {sells} Sell {sentiment}\n"
-            if ratings_text:
-                embed.add_field(name="📈 Analyst Ratings (last 3)", value=ratings_text, inline=False)
-        for article in finnhub_data[:5]:
-            headline = article.get('headline', 'No Headline')
-            source = article.get('source', 'Unknown')
-            dt = article.get('datetime')
-            date = datetime.fromtimestamp(dt).strftime('%Y-%m-%d %H:%M') if isinstance(dt, (int, float)) else str(dt)[:16] if dt else 'Unknown'
-            url = article.get('url', '')
-            if len(headline) > 256:
-                headline = headline[:253] + "..."
-            embed.add_field(name=f"{source} - {date}", value=f"[{headline}]({url})", inline=False)
-        embed.add_field(name="📊 TradingView", value=tv_field, inline=False)
-        embed.set_footer(text=f"Requested by {ctx.author.display_name}")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
-# PEG RATIO HELPER
+# PEG RATIO
 # ====================
 async def get_peg_ratio(symbol):
     try:
@@ -854,12 +621,7 @@ async def get_peg_ratio(symbol):
                     peg = None
         if peg is None or peg <= 0:
             return None, None
-        if peg < 1.0:
-            emoji = "🟢"
-        elif peg < 2.0:
-            emoji = "🟡"
-        else:
-            emoji = "🔴"
+        emoji = "🟢" if peg < 1.0 else "🟡" if peg < 2.0 else "🔴"
         return peg, f"{emoji} {peg:.2f}"
     except Exception as e:
         print(f"Error fetching PEG for {symbol}: {e}")
@@ -938,47 +700,8 @@ def format_embed(symbol, signals, timeframe, peg_str=None):
     embed.set_footer(text=f"{sym_type} · {timeframe}")
     return embed
 
-def format_zone_embed(symbol, signals, timeframe):
-    sym_type = "Crypto" if '/' in symbol else "Stock"
-    price = signals['price']
-    support = signals['support_20']
-    resistance = signals['resistance_20']
-    ema5, ema13, ema50, ema200 = signals['ema5'], signals['ema13'], signals['ema50'], signals['ema200']
-    support_levels = [support]
-    resistance_levels = [resistance]
-    if not pd.isna(ema200):
-        support_levels.append(ema200) if ema200 < price else resistance_levels.append(ema200)
-    if not pd.isna(ema50):
-        support_levels.append(ema50) if ema50 < price else resistance_levels.append(ema50)
-    if not pd.isna(ema13):
-        support_levels.append(ema13) if ema13 < price else resistance_levels.append(ema13)
-    if not pd.isna(ema5):
-        support_levels.append(ema5) if ema5 < price else resistance_levels.append(ema5)
-    support_levels.sort(reverse=True)
-    resistance_levels.sort()
-    web_url = get_tradingview_web_link(symbol)
-    tv_field = f"📊 **View on TradingView:** [Click here]({web_url})"
-    embed = discord.Embed(title=f"📊 {symbol} – {timeframe.capitalize()} Zones",
-                          description=f"Current Price: **${price:.2f}**",
-                          color=0x00ff00 if signals['net_score'] > 0 else 0xff0000 if signals['net_score'] < 0 else 0xffff00)
-    sup_text = ""
-    for i, level in enumerate(support_levels):
-        sup_text += f"**Primary Support:** ${level:.2f}\n" if i == 0 else f"Secondary Support: ${level:.2f}\n"
-    if sup_text:
-        embed.add_field(name="📉 Support (Buy Zone)", value=sup_text, inline=False)
-    res_text = ""
-    for i, level in enumerate(resistance_levels):
-        res_text += f"**Primary Resistance:** ${level:.2f}\n" if i == 0 else f"Secondary Resistance: ${level:.2f}\n"
-    if res_text:
-        embed.add_field(name="📈 Resistance (Sell Zone)", value=res_text, inline=False)
-    target = resistance + (resistance - support)
-    embed.add_field(name="🎯 Projected Target", value=f"${target:.2f}", inline=False)
-    embed.add_field(name="📊 TradingView", value=tv_field, inline=False)
-    embed.set_footer(text=f"{sym_type} · Based on 20-day high/low and EMAs")
-    return embed
-
 # ====================
-# COMBINED SYMBOL REPORT FUNCTIONS
+# COMBINED REPORT
 # ====================
 async def send_combined_symbol_report(ctx, symbol, symbol_signals):
     timeframe_priority = {'5min': 1, '15min': 2, '30min': 3, '1h': 4, '4h': 5, 'daily': 6, 'weekly': 7}
@@ -1043,40 +766,8 @@ async def send_symbol_timeframe_summary(ctx, symbol, symbol_signals):
     embed.add_field(name="", value=recommendation, inline=False)
     await ctx.send(embed=embed)
 
-async def send_final_summary(ctx, signal_summary):
-    if not signal_summary:
-        return
-    embed = discord.Embed(title="📊 MULTI-TIMEFRAME SCAN COMPLETE",
-                          description=f"Found signals for **{len(signal_summary)}** symbols", color=0x3498db)
-    strong_buy, buy, neutral, sell, strong_sell = [], [], [], [], []
-    for symbol, timeframes in signal_summary.items():
-        avg_score = sum(sig['net_score'] for sig in timeframes.values()) / len(timeframes)
-        bullish_count = sum(1 for sig in timeframes.values() if sig['net_score'] > 0)
-        if avg_score >= 1.5:
-            strong_buy.append(f"{symbol} ({bullish_count}/{len(timeframes)})")
-        elif avg_score > 0:
-            buy.append(f"{symbol} ({bullish_count}/{len(timeframes)})")
-        elif avg_score == 0:
-            neutral.append(f"{symbol}")
-        elif avg_score > -1.5:
-            sell.append(f"{symbol}")
-        else:
-            strong_sell.append(f"{symbol}")
-    if strong_buy:
-        embed.add_field(name="🟢🟢 STRONG BUY", value="\n".join(strong_buy[:10]), inline=False)
-    if buy:
-        embed.add_field(name="🟢 BUY", value="\n".join(buy[:10]), inline=False)
-    if neutral:
-        embed.add_field(name="⚪ NEUTRAL", value="\n".join(neutral[:10]), inline=False)
-    if sell:
-        embed.add_field(name="🔴 SELL", value="\n".join(sell[:10]), inline=False)
-    if strong_sell:
-        embed.add_field(name="🔴🔴 STRONG SELL", value="\n".join(strong_sell[:10]), inline=False)
-    embed.set_footer(text="Use !signal SYMBOL for detailed analysis")
-    await ctx.send(embed=embed)
-
 # ====================
-# OPTIONS FLOW SCANNER
+# OPTIONS FLOW
 # ====================
 async def get_stock_price(symbol):
     try:
@@ -1330,7 +1021,7 @@ async def scan_options_flow(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# MARKET STRUCTURE ANALYSIS
+# MARKET STRUCTURE
 # ====================
 def find_swings(df, window=5):
     if len(df) < window * 2 + 1:
@@ -1470,7 +1161,7 @@ def generate_structure_chart(df, symbol, structure):
 # STRUCTURE COMMAND
 # ====================
 @bot.command(name='structure')
-async def market_structure(ctx, ticker: str, timeframe: str = '4h'):
+async def market_structure(ctx, ticker: str, timeframe: str = 'daily'):
     if user_busy.get(ctx.author.id):
         return
     user_busy[ctx.author.id] = True
@@ -1596,10 +1287,10 @@ async def market_structure(ctx, ticker: str, timeframe: str = '4h'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# TREND STRENGTH COMMAND
+# STRENGTH COMMAND
 # ====================
 @bot.command(name='strength')
-async def trend_strength(ctx, ticker: str, timeframe: str = '4h'):
+async def trend_strength(ctx, ticker: str, timeframe: str = 'daily'):
     if user_busy.get(ctx.author.id):
         return
     user_busy[ctx.author.id] = True
@@ -1657,235 +1348,8 @@ async def trend_strength(ctx, ticker: str, timeframe: str = '4h'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# ZONE COMMAND
+# UPCOMING
 # ====================
-@bot.command(name='zone')
-async def zone(ctx, ticker: str, timeframe: str = '30min'):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        now = datetime.now()
-        last = last_command_time.get(ctx.author.id)
-        if last and (now - last) < timedelta(seconds=5):
-            return
-        last_command_time[ctx.author.id] = now
-        timeframe = timeframe.lower()
-        valid_timeframes = ['5min', '15min', '30min', '1h', '4h', 'daily', 'weekly']
-        if timeframe not in valid_timeframes:
-            await ctx.send("Invalid timeframe. Use 5min, 15min, 30min, 1h, 4h, daily, or weekly.")
-            return
-        symbol = normalize_symbol(ticker)
-        if timeframe == '30min':
-            await ctx.send(f"🔍 Scanning 30‑minute chart for **{symbol}** to find demand zones...")
-            try:
-                df = await fetch_ohlcv(symbol, '30min')
-            except Exception as e:
-                await ctx.send(f"❌ Error fetching data for {symbol}: {str(e)}")
-                return
-            if df is None or df.empty:
-                await ctx.send(f"❌ Could not fetch 30min data for {symbol}.")
-                return
-            current_price = df['close'].iloc[-1]
-            try:
-                zones = find_demand_zones(df)
-            except Exception as e:
-                await ctx.send(f"❌ Error analyzing demand zones: {str(e)}")
-                return
-            struct_df = await fetch_ohlcv(symbol, '4h')
-            structure = analyze_structure(struct_df) if struct_df is not None else None
-            if not zones:
-                await ctx.send(f"No clear demand zones found for {symbol} on 30min.")
-                return
-            embed = discord.Embed(title=f"📉 Demand Zones for {symbol} (30min)", description=f"Current Price: **${current_price:.2f}**", color=0x00ff00)
-            if structure:
-                struct_text = f"**{structure['trend'].capitalize()}** – {structure['description']}"
-                embed.add_field(name="🏛️ Market Structure (4h)", value=struct_text, inline=False)
-            for z in zones:
-                distance = (current_price - z['level']) / current_price * 100
-                status = "🔵 **NEAR**" if abs(distance) < 2 else ""
-                date_str = z['date'].strftime('%m/%d') if hasattr(z['date'], 'strftime') else ''
-                embed.add_field(name=f"Support at ${z['level']:.2f} ({date_str})", value=f"Distance: {distance:.1f}% {status}\nTouches: {z['strength']}", inline=False)
-            near_zones = [z for z in zones if abs((current_price - z['level']) / current_price) < 0.02]
-            if near_zones and '/' not in symbol:
-                best_zone = min(near_zones, key=lambda z: abs(current_price - z['level']))
-                try:
-                    stock = yf.Ticker(symbol)
-                    expirations = stock.options
-                    if expirations:
-                        today = datetime.now().date()
-                        primary_exp = None
-                        for exp in expirations:
-                            exp_date = datetime.strptime(exp, '%Y-%m-%d').date()
-                            dte = (exp_date - today).days
-                            if 30 <= dte <= 45:
-                                primary_exp = exp
-                                break
-                        if not primary_exp and expirations:
-                            primary_exp = expirations[0]
-                        if primary_exp:
-                            opt_chain = stock.option_chain(primary_exp)
-                            price = current_price
-                            offset = 5.0 if price > 100 else 2.0 if price > 50 else 1.0 if price > 10 else max(0.5, price * 0.15)
-                            target_strike = price - offset
-                            calls = opt_chain.calls
-                            if not calls.empty:
-                                calls['strike_diff'] = abs(calls['strike'] - target_strike)
-                                best_call = calls.loc[calls['strike_diff'].idxmin()]
-                                strike, last = best_call['strike'], best_call.get('lastPrice', 'N/A')
-                                bid, ask = best_call.get('bid', 'N/A'), best_call.get('ask', 'N/A')
-                                volume = best_call.get('volume', 'N/A')
-                                premium = (bid + ask) / 2 if bid != 'N/A' and ask != 'N/A' and bid > 0 and ask > 0 else last if last != 'N/A' else None
-                                breakeven = strike + premium if premium else 'N/A'
-                                option_text = (f"**Strike:** ${strike:.2f}\n**Expiration:** {primary_exp}\n**Last:** {last}\n"
-                                               f"**Bid/Ask:** {bid}/{ask}\n**Volume:** {volume}\n**Est. Premium:** ${premium:.2f}\n"
-                                               f"**Breakeven:** ${breakeven:.2f}" if breakeven != 'N/A' else "Breakeven N/A")
-                                embed.add_field(name="💡 Suggested Call Option (ITM)", value=option_text, inline=False)
-                except Exception as e:
-                    embed.add_field(name="Options suggestion", value=f"Could not fetch options: {str(e)}", inline=False)
-            if structure and structure['last_event'] == 'BOS' and structure['trend'] == 'downtrend':
-                embed.add_field(name="⚠️ Trading Advice", value="**Downtrend with BOS – trend continuing DOWN.** Consider PUTS or stay away.", inline=False)
-            elif structure and structure['last_event'] == 'CHoCH' and structure['trend'] == 'downtrend' and structure['last_event_direction'] == 'up':
-                embed.add_field(name="📈 Trading Advice", value="**Change of Character (CHoCH) detected – reversal to UPTREND.** Consider CALLS.", inline=False)
-            elif structure and structure['trend'] == 'uptrend':
-                embed.add_field(name="📈 Trading Advice", value="**Uptrend confirmed.** This demand zone is a potential bounce area. Consider CALLS.", inline=False)
-            try:
-                chart_buffer = generate_zone_chart(df, symbol, zones)
-                if chart_buffer:
-                    file = discord.File(chart_buffer, filename='zone_chart.png')
-                    embed.set_image(url='attachment://zone_chart.png')
-                    embed.set_footer(text="⚠️ Options are risky. This is not financial advice.")
-                    await ctx.send(embed=embed, file=file)
-                else:
-                    embed.set_footer(text="⚠️ Options are risky. This is not financial advice.")
-                    await ctx.send(embed=embed)
-            except Exception as e:
-                await ctx.send(f"❌ Error generating chart: {str(e)}")
-            return
-        await ctx.send(f"🔍 Fetching zones for **{symbol}** ({timeframe})...")
-        df = await fetch_ohlcv(symbol, timeframe)
-        if df is None or df.empty:
-            await ctx.send(f"Could not fetch data for {symbol}.")
-            return
-        df = calculate_indicators(df)
-        signals = get_signals(df)
-        embed = format_zone_embed(symbol, signals, timeframe)
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ An unexpected error occurred: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
-# FINVIZ SCANNER
-# ====================
-@bot.command(name='finviz_scan')
-async def finviz_scan(ctx, *, filters: str = None):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        now = datetime.now()
-        last = last_command_time.get(ctx.author.id)
-        if last and (now - last) < timedelta(seconds=5):
-            return
-        last_command_time[ctx.author.id] = now
-        if not filters:
-            help_embed = discord.Embed(title="🔎 Finviz Scanner Help", description="Use `!finviz_scan` followed by a comma‑separated list of filters.\n\n**Example:**\n`!finviz_scan Price: $10 to $20, Option/Short: Optionable, Average Volume: Over 1M, Relative Volume: Over 1.5, Change: Up 3%`\n\n**Available filters (common ones):**\n- `Price: $10 to $20`\n- `Option/Short: Optionable`\n- `Average Volume: Over 1M`\n- `Relative Volume: Over 1.5`\n- `Change: Up 3%`\n- `Market Cap.: +Mid (over $2bln)`\n- `EPS growth this year: Positive`\n- `RSI (14): Over 50`\n- `20-Day Simple Moving Average: Price above SMA20`\n\n**Tip:** You can combine many filters. The scanner will return up to 50 results.", color=0x3498db)
-            await ctx.send(embed=help_embed)
-            return
-        await ctx.send("🔎 Running Finviz scan... This may take a few seconds.")
-        filter_list = [f.strip() for f in filters.split(',') if f.strip()]
-        if not filter_list:
-            await ctx.send("❌ No valid filters provided.")
-            return
-        filter_dict = {}
-        for f in filter_list:
-            if ':' in f:
-                key, value = f.split(':', 1)
-                filter_dict[key.strip()] = value.strip()
-            else:
-                filter_dict[f] = ""
-        fov = Overview()
-        fov.set_filter(filters_dict=filter_dict)
-        df = fov.screener_view()
-        if df.empty:
-            await ctx.send("📭 No stocks found matching your filters.")
-            return
-        df = df.head(25)
-        embed = discord.Embed(title="📊 Finviz Scan Results", description=f"Filters used: {filters[:200]}{'...' if len(filters) > 200 else ''}", color=0x00ff00, timestamp=datetime.now())
-        results_text = ""
-        for idx, row in df.iterrows():
-            ticker = row.get('Ticker', 'N/A')
-            price = row.get('Price', 'N/A')
-            change = row.get('Change', 'N/A')
-            volume = row.get('Volume', 'N/A')
-            rel_vol = row.get('Rel Volume', 'N/A')
-            market_cap = row.get('Market Cap', 'N/A')
-            results_text += f"**{ticker}** – ${price} ({change}) | Vol: {volume} | RelVol: {rel_vol} | MCap: {market_cap}\n"
-        if results_text:
-            add_field_safe(embed, "📈 Top Matches", results_text, inline=False)
-        else:
-            embed.add_field(name="📈 Top Matches", value="No data returned", inline=False)
-        embed.set_footer(text="Use !structure TICKER or !flow TICKER for deeper analysis")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Finviz scan error: {str(e)}")
-        print(f"Finviz error: {e}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-@bot.command(name='cheap_options')
-async def cheap_options(ctx):
-    filters = "Price: $10 to $20, Option/Short: Optionable, Average Volume: Over 1M, Relative Volume: Over 1.5, Change: Up 3%"
-    await finviz_scan(ctx, filters=filters)
-
-@bot.command(name='hype_stocks')
-async def hype_stocks(ctx):
-    filters = "Relative Volume: Over 2, Change: Up 5%, Option/Short: Optionable, Average Volume: Over 500K"
-    await finviz_scan(ctx, filters=filters)
-
-@bot.command(name='cheap_plays')
-async def cheap_plays(ctx):
-    await cheap_options(ctx)
-
-# ====================
-# UPCOMING COMMAND - FIXED
-# ====================
-async def get_earnings_stats(symbol, earnings_date):
-    try:
-        stock = yf.Ticker(symbol)
-        earn_dt = datetime.strptime(earnings_date, '%Y-%m-%d')
-        today = datetime.now()
-        expirations = stock.options
-        if not expirations:
-            return "N/A", "N/A"
-        target_exp = None
-        for exp in expirations:
-            exp_dt = datetime.strptime(exp, '%Y-%m-%d').date()
-            if exp_dt >= earn_dt.date():
-                target_exp = exp
-                break
-        if not target_exp:
-            return "N/A", "N/A"
-        opt_chain = stock.option_chain(target_exp)
-        calls, puts = opt_chain.calls, opt_chain.puts
-        current_price = stock.history(period="1d")['Close'].iloc[-1]
-        if calls.empty or puts.empty:
-            return "N/A", "N/A"
-        calls['diff'] = abs(calls['strike'] - current_price)
-        puts['diff'] = abs(puts['strike'] - current_price)
-        atm_call = calls.loc[calls['diff'].idxmin()]
-        atm_put = puts.loc[puts['diff'].idxmin()]
-        call_price = (atm_call['bid'] + atm_call['ask']) / 2 if atm_call['bid'] > 0 and atm_call['ask'] > 0 else atm_call['lastPrice']
-        put_price = (atm_put['bid'] + atm_put['ask']) / 2 if atm_put['bid'] > 0 and atm_put['ask'] > 0 else atm_put['lastPrice']
-        straddle = call_price + put_price
-        expected_pct = (straddle / current_price) * 100
-        return f"{expected_pct:.1f}%", "N/A"
-    except Exception as e:
-        print(f"Error getting earnings stats: {e}")
-        return "N/A", "N/A"
-
 @bot.command(name='upcoming')
 async def upcoming_events(ctx, ticker: str):
     if user_busy.get(ctx.author.id):
@@ -1897,13 +1361,9 @@ async def upcoming_events(ctx, ticker: str):
         if last and (now - last) < timedelta(seconds=5):
             return
         last_command_time[ctx.author.id] = now
-
         symbol = ticker.upper()
         await ctx.send(f"🔍 Fetching upcoming events for **{symbol}**...")
-
         stock = yf.Ticker(symbol)
-        
-        # Get earnings
         earnings_list = []
         try:
             earnings_dates = stock.earnings_dates
@@ -1942,8 +1402,6 @@ async def upcoming_events(ctx, ticker: str):
                         earnings_list.append({'date': e_date.strftime('%Y-%m-%d'), 'eps_est': eps_est, 'expected_move': exp_move})
         except Exception as e:
             print(f"Error fetching earnings: {e}")
-
-        # Get dividends
         dividends_list = []
         try:
             dividends = stock.dividends
@@ -1955,8 +1413,6 @@ async def upcoming_events(ctx, ticker: str):
                         dividends_list.append({'date': d_date.strftime('%Y-%m-%d'), 'amount': f"${amount:.2f}"})
         except Exception as e:
             print(f"Error fetching dividends: {e}")
-
-        # Get splits
         splits_list = []
         try:
             splits = stock.splits
@@ -1969,34 +1425,26 @@ async def upcoming_events(ctx, ticker: str):
                         splits_list.append({'date': s_date.strftime('%Y-%m-%d'), 'ratio': ratio_str})
         except Exception as e:
             print(f"Error fetching splits: {e}")
-
-        # Get analyst ratings
         ratings = await fetch_analyst_ratings(symbol, limit=3)
-
         if not earnings_list and not dividends_list and not splits_list and not ratings:
             await ctx.send(f"📭 No upcoming events found for {symbol}.")
             return
-
         embed = discord.Embed(title=f"📅 Upcoming Catalysts for {symbol}", color=0x00ff00, timestamp=datetime.now())
-
         if earnings_list:
             earnings_text = ""
             for e in earnings_list[:3]:
                 earnings_text += f"**{e['date']}** – EPS Est: {e['eps_est']} | Expected Move: {e['expected_move']}\n"
             embed.add_field(name="📊 Earnings (Upcoming)", value=earnings_text, inline=False)
-
         if dividends_list:
             div_text = ""
             for d in dividends_list[:2]:
                 div_text += f"**{d['date']}** – Amount: {d['amount']}\n"
             embed.add_field(name="💰 Dividends", value=div_text, inline=False)
-
         if splits_list:
             split_text = ""
             for s in splits_list[:2]:
                 split_text += f"**{s['date']}** – Ratio: {s['ratio']}\n"
             embed.add_field(name="🔄 Stock Splits", value=split_text, inline=False)
-
         if ratings:
             ratings_text = ""
             for r in ratings[:3]:
@@ -2014,20 +1462,17 @@ async def upcoming_events(ctx, ticker: str):
                     ratings_text += f"**{period}** – {buys} Buy / {h} Hold / {sells} Sell {sentiment}\n"
             if ratings_text:
                 embed.add_field(name="📈 Analyst Ratings (Last 3 Months)", value=ratings_text, inline=False)
-
         web_url = get_tradingview_web_link(symbol)
         embed.add_field(name="📊 TradingView", value=f"[Click here for charts]({web_url})", inline=False)
         embed.set_footer(text="Expected move = implied volatility from options")
-
         await ctx.send(embed=embed)
-
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
     finally:
         user_busy[ctx.author.id] = False
 
 # ====================
-# BACKTESTING COMMAND
+# BACKTEST
 # ====================
 @bot.command(name='backtest')
 async def backtest(ctx, symbol: str, days: int = 365, cost: float = 0.001):
@@ -2119,7 +1564,7 @@ async def backtest(ctx, symbol: str, days: int = 365, cost: float = 0.001):
         user_busy[ctx.author.id] = False
 
 # ====================
-# COMMAND: !signal
+# SIGNAL (single)
 # ====================
 @bot.command(name='signal')
 async def signal_single(ctx, ticker: str):
@@ -2149,7 +1594,7 @@ async def signal_single(ctx, ticker: str):
         user_busy[ctx.author.id] = False
 
 # ====================
-# COMMAND: !signals
+# SIGNALS (watchlist)
 # ====================
 @bot.command(name='signals')
 async def signals(ctx):
@@ -2198,262 +1643,10 @@ async def signals(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# COMMAND: !scan
-# ====================
-@bot.command(name='scan')
-async def scan(ctx, target='all', timeframe='daily'):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        now = datetime.now()
-        last = last_command_time.get(ctx.author.id)
-        if last and (now - last) < timedelta(seconds=5):
-            return
-        last_command_time[ctx.author.id] = now
-        timeframe = timeframe.lower()
-        valid_timeframes = ['5min', '15min', '30min', '1h', '4h', 'daily', 'weekly']
-        if timeframe not in valid_timeframes:
-            await ctx.send("Invalid timeframe. Use 5min, 15min, 30min, 1h, 4h, daily, or weekly.")
-            return
-        watchlist = await load_watchlist()
-        symbols = watchlist['stocks'] + watchlist['crypto']
-        if target.lower() != 'all':
-            symbol = normalize_symbol(target)
-            await ctx.send(f"Scanning **{symbol}** ({timeframe})...")
-            df = await fetch_ohlcv(symbol, timeframe)
-            if df is None or df.empty:
-                await ctx.send(f"Could not fetch data for {symbol}.")
-                return
-            df_calc = calculate_indicators(df)
-            signals = get_signals(df_calc)
-            peg_str = None
-            if '/' not in symbol:
-                _, peg_str = await get_peg_ratio(symbol)
-            embed = format_embed(symbol, signals, timeframe, peg_str=peg_str)
-            try:
-                chart_buffer = generate_chart_image(df, symbol, timeframe)
-                if chart_buffer:
-                    file = discord.File(chart_buffer, filename='chart.png')
-                    embed.set_image(url='attachment://chart.png')
-                    await ctx.send(embed=embed, file=file)
-                else:
-                    await ctx.send(embed=embed)
-            except Exception as e:
-                print(f"Chart generation failed: {e}")
-                await ctx.send(embed=embed)
-            return
-        await ctx.send(f"Scanning all symbols ({len(symbols)}) on {timeframe} timeframe...")
-        for symbol in symbols:
-            if await check_cancel(ctx):
-                break
-            df = await fetch_ohlcv(symbol, timeframe)
-            if df is not None and not df.empty:
-                df_calc = calculate_indicators(df)
-                signals = get_signals(df_calc)
-                peg_str = None
-                if '/' not in symbol:
-                    _, peg_str = await get_peg_ratio(symbol)
-                embed = format_embed(symbol, signals, timeframe, peg_str=peg_str)
-                try:
-                    chart_buffer = generate_chart_image(df, symbol, timeframe)
-                    if chart_buffer:
-                        file = discord.File(chart_buffer, filename='chart.png')
-                        embed.set_image(url='attachment://chart.png')
-                        await ctx.send(embed=embed, file=file)
-                    else:
-                        await ctx.send(embed=embed)
-                except Exception as e:
-                    print(f"Chart generation failed: {e}")
-                    await ctx.send(embed=embed)
-            await asyncio.sleep(1)
-        cancellation_flags[ctx.author.id] = False
-        await ctx.send("Scan complete.")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
-# ZONE HELPER
-# ====================
-def find_demand_zones(df, lookback=200, threshold_percentile=90, touch_tolerance=0.005):
-    if len(df) < 50:
-        return []
-    df = df.iloc[-lookback:].copy()
-    df['range'] = df['high'] - df['low']
-    threshold = np.percentile(df['range'].dropna(), threshold_percentile)
-    large_candles = df[df['range'] > threshold]
-    zones = []
-    for idx, row in large_candles.iterrows():
-        level = row['low']
-        after = df.loc[idx:]
-        if len(after) < 2:
-            continue
-        if (after['close'] < level * (1 - touch_tolerance)).any():
-            continue
-        touches = after['low'] <= level * (1 + touch_tolerance)
-        strength = int(touches.sum())
-        if strength >= 1:
-            zones.append({'level': level, 'date': idx, 'strength': strength})
-    zones.sort(key=lambda x: x['level'])
-    return zones
-
-# ====================
-# TRADE TRACKING COMMANDS
-# ====================
-@bot.command(name='track')
-async def track_trade(ctx, action: str, symbol: str, *, details: str = None):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        now = datetime.now()
-        last = last_command_time.get(ctx.author.id)
-        if last and (now - last) < timedelta(seconds=5):
-            return
-        last_command_time[ctx.author.id] = now
-        action, symbol = action.upper(), symbol.upper()
-        if action in ['BUY', 'OPEN']:
-            parts = details.split() if details else []
-            option_type = parts[0].upper() if parts and parts[0] in ['CALL', 'PUT'] else None
-            strike, premium = None, None
-            for i, p in enumerate(parts):
-                if p.lower() == 'strike' and i + 1 < len(parts):
-                    strike = float(parts[i + 1])
-                elif p.replace('.', '').isdigit() and not p.lower() == 'strike':
-                    if premium is None:
-                        premium = float(p)
-            trade = {'user_id': str(ctx.author.id), 'symbol': symbol, 'action': 'BUY', 'option_type': option_type,
-                     'strike': strike, 'premium': premium, 'entry_date': now, 'entry_price': premium, 'status': 'OPEN', 'strategy': None}
-            await trades_collection.insert_one(trade)
-            opt_text = f" {option_type} ${strike:.0f} strike" if option_type and strike else ""
-            await ctx.send(f"✅ Tracked: **BUY {symbol}{opt_text} at ${premium:.2f}**" if premium else f"✅ Tracked: **BUY {symbol}**")
-        elif action in ['SELL', 'CLOSE']:
-            open_trade = await trades_collection.find_one({'user_id': str(ctx.author.id), 'symbol': symbol, 'status': 'OPEN'}, sort=[('entry_date', -1)])
-            if not open_trade:
-                await ctx.send(f"❌ No open trade found for {symbol}. Use `!track BUY {symbol}` first.")
-                return
-            if details:
-                if details.endswith('%'):
-                    profit_pct = float(details[:-1])
-                    entry_premium = open_trade.get('premium', 0)
-                    exit_premium = entry_premium * (1 + profit_pct / 100) if entry_premium > 0 else None
-                else:
-                    exit_premium = float(details)
-                    profit_pct = ((exit_premium - open_trade.get('premium', 0)) / open_trade.get('premium', 1)) * 100 if open_trade.get('premium') else None
-            else:
-                exit_premium, profit_pct = None, None
-            await trades_collection.update_one({'_id': open_trade['_id']}, {'$set': {'status': 'CLOSED', 'exit_date': now,
-                'exit_premium': exit_premium, 'profit_pct': profit_pct,
-                'profit_amount': (exit_premium - open_trade.get('premium', 0)) * 100 if exit_premium and open_trade.get('premium') else None}})
-            if profit_pct is not None:
-                emoji = "🟢" if profit_pct > 0 else "🔴" if profit_pct < 0 else "⚪"
-                await ctx.send(f"✅ Closed **{symbol}** trade: {emoji} {profit_pct:+.1f}%")
-            else:
-                await ctx.send(f"✅ Closed **{symbol}** trade.")
-        else:
-            await ctx.send("❌ Invalid action. Use `!track BUY SYMBOL` or `!track CLOSE SYMBOL`")
-    except Exception as e:
-        await ctx.send(f"❌ Error tracking trade: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-@bot.command(name='trades')
-async def list_trades(ctx, symbol: str = None, limit: int = 10):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        query = {'user_id': str(ctx.author.id)}
-        if symbol:
-            query['symbol'] = symbol.upper()
-        trades = await trades_collection.find(query).sort('entry_date', -1).to_list(length=limit)
-        if not trades:
-            await ctx.send(f"📭 No trades found. Start tracking with `!track BUY SYMBOL`")
-            return
-        title = f"📋 Recent Trades - {symbol.upper()}" if symbol else "📋 Recent Trades"
-        embed = discord.Embed(title=title, color=0x3498db, timestamp=datetime.now())
-        trade_list = ""
-        for t in trades[:limit]:
-            status = "🟢 OPEN" if t.get('status') == 'OPEN' else "🔒 CLOSED"
-            profit_str = f"{t.get('profit_pct', 0):+.1f}%" if t.get('profit_pct') is not None else "N/A"
-            entry_date = t['entry_date'].strftime('%m/%d') if hasattr(t['entry_date'], 'strftime') else str(t['entry_date'])[:10]
-            opt_info = f" {t['option_type']} ${t.get('strike', 0):.0f} strike" if t.get('option_type') else ""
-            trade_list += f"**{t['symbol']}**{opt_info} {status} | Entry: ${t.get('premium', 0):.2f} | P&L: {profit_str} | {entry_date}\n"
-        embed.add_field(name="Trades", value=trade_list or "None", inline=False)
-        embed.set_footer(text="Use !performance for detailed stats | !performance NIO for symbol stats")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-@bot.command(name='performance', aliases=['stats', 'perf'])
-async def performance(ctx, symbol: str = None, days: int = 30):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        if symbol and symbol.isdigit():
-            days, symbol = int(symbol), None
-        now, cutoff = datetime.now(), datetime.now() - timedelta(days=days)
-        query = {'user_id': str(ctx.author.id), 'status': 'CLOSED', 'exit_date': {'$gte': cutoff}}
-        if symbol:
-            query['symbol'] = symbol.upper()
-        trades = await trades_collection.find(query).to_list(length=1000)
-        if not trades:
-            await ctx.send(f"📭 No closed trades found. Start tracking with `!track BUY SYMBOL`")
-            return
-        total_trades, winning_trades = len(trades), [t for t in trades if t.get('profit_pct', 0) > 0]
-        losing_trades = [t for t in trades if t.get('profit_pct', 0) < 0]
-        win_rate = len(winning_trades) / total_trades * 100 if total_trades > 0 else 0
-        total_profit = sum(t.get('profit_pct', 0) for t in trades)
-        avg_win = sum(t.get('profit_pct', 0) for t in winning_trades) / len(winning_trades) if winning_trades else 0
-        avg_loss = abs(sum(t.get('profit_pct', 0) for t in losing_trades) / len(losing_trades)) if losing_trades else 0
-        gross_profit, gross_loss = sum(t.get('profit_pct', 0) for t in winning_trades), abs(sum(t.get('profit_pct', 0) for t in losing_trades))
-        profit_factor = gross_profit / gross_loss if gross_loss > 0 else float('inf')
-        best_trade = max(trades, key=lambda x: x.get('profit_pct', -999)) if trades else None
-        worst_trade = min(trades, key=lambda x: x.get('profit_pct', 999)) if trades else None
-        title = f"📊 Trading Performance{f' - {symbol.upper()}' if symbol else ''} (Last {days} days)"
-        embed = discord.Embed(title=title, color=0x00ff00 if total_profit > 0 else 0xff0000, timestamp=now)
-        embed.add_field(name="Total Trades", value=str(total_trades), inline=True)
-        embed.add_field(name="Win Rate", value=f"{win_rate:.1f}%", inline=True)
-        embed.add_field(name="Total P&L", value=f"{total_profit:+.1f}%", inline=True)
-        embed.add_field(name="Avg Win", value=f"{avg_win:+.1f}%", inline=True)
-        embed.add_field(name="Avg Loss", value=f"{avg_loss:+.1f}%", inline=True)
-        embed.add_field(name="Profit Factor", value=f"{profit_factor:.2f}", inline=True)
-        if best_trade:
-            embed.add_field(name="🏆 Best Trade", value=f"{best_trade['symbol']}: {best_trade.get('profit_pct', 0):+.1f}%", inline=True)
-        if worst_trade:
-            embed.add_field(name="📉 Worst Trade", value=f"{worst_trade['symbol']}: {worst_trade.get('profit_pct', 0):+.1f}%", inline=True)
-        if not symbol:
-            symbol_stats = {}
-            for t in trades:
-                sym = t['symbol']
-                if sym not in symbol_stats:
-                    symbol_stats[sym] = {'trades': 0, 'wins': 0, 'profit': 0}
-                symbol_stats[sym]['trades'] += 1
-                symbol_stats[sym]['profit'] += t.get('profit_pct', 0)
-                if t.get('profit_pct', 0) > 0:
-                    symbol_stats[sym]['wins'] += 1
-            top_symbols = sorted(symbol_stats.items(), key=lambda x: x[1]['profit'], reverse=True)[:3]
-            if top_symbols:
-                symbol_text = ""
-                for sym, stats in top_symbols:
-                    win_pct = stats['wins'] / stats['trades'] * 100
-                    symbol_text += f"**{sym}**: {stats['profit']:+.1f}% ({stats['wins']}/{stats['trades']} wins, {win_pct:.0f}%)\n"
-                embed.add_field(name="📈 Best Symbols", value=symbol_text, inline=False)
-        embed.set_footer(text="Track trades with !track BUY SYMBOL and !track CLOSE SYMBOL")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
-# QUICK SCORE COMMAND - UPDATED WITH FULL SCORING SYSTEM
+# SCORE (fast scan)
 # ====================
 @bot.command(name='score')
-async def quick_score(ctx, target: str = None, timeframe: str = '4h'):
+async def quick_score(ctx, target: str = None, timeframe: str = 'daily'):
     if user_busy.get(ctx.author.id):
         return
     user_busy[ctx.author.id] = True
@@ -2469,7 +1662,6 @@ async def quick_score(ctx, target: str = None, timeframe: str = '4h'):
             await ctx.send(f"Invalid timeframe. Use: {', '.join(valid_timeframes)}")
             return
 
-        # Single symbol mode
         if target and target.lower() != 'all':
             symbol = normalize_symbol(target)
             if '/' in symbol:
@@ -2490,7 +1682,6 @@ async def quick_score(ctx, target: str = None, timeframe: str = '4h'):
             await ctx.send(embed=embed)
             return
 
-        # Scan watchlist
         watchlist = await load_watchlist()
         symbols = watchlist['stocks']
         if not symbols:
@@ -2533,128 +1724,172 @@ async def quick_score(ctx, target: str = None, timeframe: str = '4h'):
         user_busy[ctx.author.id] = False
 
 async def calculate_quick_score(df, symbol, timeframe):
-    """Quick score based on market structure, ADX, RSI, EMA, and volume"""
+    """Moe-style score: 3 EMA questions + ADX + RSI + volume + channel + structure"""
     if df is None or df.empty:
         return 0, "No data"
-    
     current_price = df['close'].iloc[-1]
     rsi = df['rsi'].iloc[-1] if 'rsi' in df.columns else 50
     adx = ta.trend.adx(df['high'], df['low'], df['close'], window=14).iloc[-1] if len(df) >= 20 else 20
+    ema5 = df['ema5'].iloc[-1] if 'ema5' in df.columns else current_price
     ema13 = df['ema13'].iloc[-1] if 'ema13' in df.columns else current_price
     ema50 = df['ema50'].iloc[-1] if 'ema50' in df.columns else current_price
-    ema200 = df['ema200'].iloc[-1] if 'ema200' in df.columns else current_price
-    above_ema13 = current_price > ema13
-    above_ema50 = current_price > ema50
-    above_ema200 = current_price > ema200
+    above_5 = current_price > ema5
+    above_13 = current_price > ema13
+    above_50 = current_price > ema50
+    stacked = ema5 > ema13 > ema50
+    both_above_50 = ema5 > ema50 and ema13 > ema50
     avg_volume = df['volume'].tail(20).mean()
     current_volume = df['volume'].iloc[-1]
     volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1
-    
-    # Market structure analysis
     structure = analyze_structure(df)
-    
+    channel = detect_channel(df)
     score = 0
     details = []
-    
-    # 1. Market structure (0-25 points)
+    if above_5:
+        score += 10; details.append("✅ Above 5 EMA: +10")
+    else:
+        details.append("🔴 Below 5 EMA: 0")
+    if above_13:
+        score += 10; details.append("✅ Above 13 EMA: +10 (bounce has legs)")
+    else:
+        details.append("🔴 Below 13 EMA: 0 (bounce may fail)")
+    if above_50:
+        score += 10; details.append("✅ Above 50 EMA: +10 (trend intact)")
+    else:
+        score -= 10; details.append("🔴 Below 50 EMA: -10 (trend broken)")
+    if stacked:
+        score += 10; details.append("✅ 5 > 13 > 50 stacked: +10")
+    elif both_above_50:
+        score += 5; details.append("🟡 5 & 13 above 50: +5")
     if structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'up':
-        score += 25
-        details.append(f"✅ CHoCH UP: +25 (bullish reversal)")
+        score += 20; details.append("✅ CHoCH UP: +20")
     elif structure['last_event'] == 'BOS' and structure['last_event_direction'] == 'up':
-        score += 20
-        details.append(f"✅ BOS UP: +20 (uptrend continuing)")
+        score += 15; details.append("✅ BOS UP: +15")
     elif structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'down':
-        score -= 25
-        details.append(f"🔴 CHoCH DOWN: -25 (bearish reversal)")
+        score -= 20; details.append("🔴 CHoCH DOWN: -20")
     elif structure['last_event'] == 'BOS' and structure['last_event_direction'] == 'down':
-        score -= 20
-        details.append(f"🔴 BOS DOWN: -20 (downtrend continuing)")
-    else:
-        details.append(f"⚪ No clear structure signal: 0")
-    
-    # 2. ADX trend strength (0-15 points)
+        score -= 15; details.append("🔴 BOS DOWN: -15")
     if adx > 25:
-        score += 15
-        details.append(f"✅ Strong trend (ADX: {adx:.1f}): +15")
+        score += 10; details.append(f"✅ Strong trend (ADX: {adx:.1f}): +10")
     elif adx > 20:
-        score += 8
-        details.append(f"🟡 Moderate trend (ADX: {adx:.1f}): +8")
-    elif adx > 15:
-        score += 3
-        details.append(f"🟡 Weak trend (ADX: {adx:.1f}): +3")
+        score += 5; details.append(f"🟡 Moderate trend (ADX: {adx:.1f}): +5")
     else:
-        score -= 5
-        details.append(f"🔴 Very weak / ranging (ADX: {adx:.1f}): -5")
-    
-    # 3. RSI momentum (0-10 points)
+        score -= 5; details.append(f"🔴 Weak trend (ADX: {adx:.1f}): -5")
     if 30 <= rsi <= 70:
-        score += 10
-        details.append(f"✅ RSI neutral ({rsi:.1f}): +10")
+        score += 5; details.append(f"✅ RSI neutral ({rsi:.1f}): +5")
     elif rsi < 30:
-        score += 8
-        details.append(f"🟢 RSI oversold ({rsi:.1f}): +8 (potential bounce)")
+        score += 5; details.append(f"🟢 RSI oversold ({rsi:.1f}): +5")
     elif rsi > 70:
-        score -= 8
-        details.append(f"🔴 RSI overbought ({rsi:.1f}): -8 (pullback risk)")
-    
-    # 4. EMA alignment (0-10 points)
-    ema_score = 0
-    if above_ema13:
-        ema_score += 3
-    if above_ema50:
-        ema_score += 3
-    if above_ema200:
-        ema_score += 4
-    if ema13 > ema50 > ema200:
-        ema_score += 5
-    score += ema_score
-    details.append(f"🟡 EMA position: +{ema_score} ({'Above' if above_ema13 else 'Below'} 13, {'Above' if above_ema50 else 'Below'} 50, {'Above' if above_ema200 else 'Below'} 200)")
-    
-    # 5. Volume (0-10 points)
+        score -= 5; details.append(f"🔴 RSI overbought ({rsi:.1f}): -5")
     if volume_ratio > 1.5:
-        score += 10
-        details.append(f"✅ High volume ({volume_ratio:.1f}x avg): +10")
-    elif volume_ratio > 1.2:
-        score += 6
-        details.append(f"🟡 Above avg volume ({volume_ratio:.1f}x avg): +6")
-    elif volume_ratio > 0.8:
-        score += 3
-        details.append(f"🟡 Normal volume ({volume_ratio:.1f}x avg): +3")
-    elif volume_ratio > 0.5:
-        score -= 5
-        details.append(f"🔴 Below avg volume ({volume_ratio:.1f}x avg): -5")
-    else:
-        score -= 10
-        details.append(f"🔴 Very low volume ({volume_ratio:.1f}x avg): -10")
-    
+        score += 5; details.append(f"✅ High volume ({volume_ratio:.1f}x): +5")
+    elif volume_ratio < 0.7:
+        score -= 5; details.append(f"🔴 Low volume ({volume_ratio:.1f}x): -5")
+    if channel and not channel['broken_down']:
+        if channel['position'] <= 0.33:
+            score += 5; details.append("✅ Near channel floor: +5")
+        elif channel['position'] >= 0.67:
+            score -= 5; details.append("🔴 Near channel ceiling: -5")
     score = max(0, min(100, score))
-    return score, "\n".join(details[:10])
+    return score, "\n".join(details[:12])
 
 def get_score_rating(score):
-    if score >= 80:
-        return "STRONG BUY"
-    elif score >= 65:
-        return "BUY"
-    elif score >= 50:
-        return "NEUTRAL (WAIT)"
-    elif score >= 35:
-        return "WEAK / AVOID"
-    else:
-        return "STRONG AVOID"
+    if score >= 80: return "STRONG BUY"
+    elif score >= 65: return "BUY"
+    elif score >= 50: return "NEUTRAL (WAIT)"
+    elif score >= 35: return "WEAK / AVOID"
+    else: return "STRONG AVOID"
 
 def get_score_color(score):
-    if score >= 65:
-        return 0x00ff00
-    elif score >= 50:
-        return 0xffff00
-    else:
-        return 0xff0000
+    if score >= 65: return 0x00ff00
+    elif score >= 50: return 0xffff00
+    else: return 0xff0000
 
 # ====================
-# CONFIRMATION COMMAND - COMBINES ALL SIGNALS
+# SCAN (detailed single symbol or watchlist)
+# ====================
+@bot.command(name='scan')
+async def scan(ctx, target: str = 'all', timeframe: str = 'daily'):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        now = datetime.now()
+        last = last_command_time.get(ctx.author.id)
+        if last and (now - last) < timedelta(seconds=5):
+            return
+        last_command_time[ctx.author.id] = now
+
+        timeframe = timeframe.lower()
+        valid_timeframes = ['5min', '15min', '30min', '1h', '4h', 'daily', 'weekly']
+        if timeframe not in valid_timeframes:
+            await ctx.send("Invalid timeframe. Use 5min, 15min, 30min, 1h, 4h, daily, or weekly.")
+            return
+
+        if target.lower() != 'all':
+            symbol = normalize_symbol(target)
+            await ctx.send(f"Scanning **{symbol}** ({timeframe})...")
+            df = await fetch_ohlcv(symbol, timeframe)
+            if df is None or df.empty:
+                await ctx.send(f"Could not fetch data for {symbol}.")
+                return
+            df_calc = calculate_indicators(df)
+            signals = get_signals(df_calc)
+            peg_str = None
+            if '/' not in symbol:
+                _, peg_str = await get_peg_ratio(symbol)
+            embed = format_embed(symbol, signals, timeframe, peg_str=peg_str)
+            three_q = moe_three_questions(df_calc, signals)
+            embed.add_field(name="🧭 MOE'S THREE QUESTIONS", value=three_q, inline=False)
+            try:
+                chart_buffer = generate_chart_image(df_calc, symbol, timeframe)
+                if chart_buffer:
+                    file = discord.File(chart_buffer, filename='chart.png')
+                    embed.set_image(url='attachment://chart.png')
+                    await ctx.send(embed=embed, file=file)
+                else:
+                    await ctx.send(embed=embed)
+            except Exception as e:
+                print(f"Chart generation failed: {e}")
+                await ctx.send(embed=embed)
+            return
+
+        watchlist = await load_watchlist()
+        symbols = watchlist['stocks'] + watchlist['crypto']
+        await ctx.send(f"Scanning all symbols ({len(symbols)}) on {timeframe} timeframe...")
+        for symbol in symbols:
+            if await check_cancel(ctx):
+                break
+            df = await fetch_ohlcv(symbol, timeframe)
+            if df is not None and not df.empty:
+                df_calc = calculate_indicators(df)
+                signals = get_signals(df_calc)
+                peg_str = None
+                if '/' not in symbol:
+                    _, peg_str = await get_peg_ratio(symbol)
+                embed = format_embed(symbol, signals, timeframe, peg_str=peg_str)
+                try:
+                    chart_buffer = generate_chart_image(df_calc, symbol, timeframe)
+                    if chart_buffer:
+                        file = discord.File(chart_buffer, filename='chart.png')
+                        embed.set_image(url='attachment://chart.png')
+                        await ctx.send(embed=embed, file=file)
+                    else:
+                        await ctx.send(embed=embed)
+                except Exception as e:
+                    print(f"Chart generation failed: {e}")
+                    await ctx.send(embed=embed)
+            await asyncio.sleep(1)
+        cancellation_flags[ctx.author.id] = False
+        await ctx.send("Scan complete.")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# CONFIRM (Moe-style full breakdown)
 # ====================
 @bot.command(name='confirm')
-async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
+async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
     if user_busy.get(ctx.author.id):
         return
     user_busy[ctx.author.id] = True
@@ -2678,23 +1913,20 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
             return
 
         df = calculate_indicators(df)
-        current_price = df['close'].iloc[-1]
-        
+        signals = get_signals(df)
+        current_price = signals['price']
         structure = analyze_structure(df)
-        rsi = df['rsi'].iloc[-1]
+        channel = detect_channel(df)
+        panic = compute_panic_line(df, signals, channel)
+        double_bottom = detect_double_bottom(df)
+        candle_closed = is_candle_closed(df)
+
+        rsi = signals['rsi']
         adx = ta.trend.adx(df['high'], df['low'], df['close'], window=14).iloc[-1]
         avg_volume = df['volume'].tail(20).mean()
         current_volume = df['volume'].iloc[-1]
         volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1
-        ema13, ema50, ema200 = df['ema13'].iloc[-1], df['ema50'].iloc[-1], df['ema200'].iloc[-1]
-        above_ema13, above_ema50, above_ema200 = current_price > ema13, current_price > ema50, current_price > ema200
 
-        # Demand zones
-        df_30 = await fetch_ohlcv(symbol, '30min')
-        zones = find_demand_zones(df_30) if df_30 is not None else []
-        near_zone = any(abs((current_price - z['level']) / current_price) < 0.02 for z in zones)
-
-        # Options flow
         unusual_flow = False
         try:
             expirations = get_key_expirations(symbol)
@@ -2712,11 +1944,9 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
         except:
             pass
 
-        # Earnings proximity
         earnings = await fetch_earnings_upcoming(symbol, days=7)
         earnings_soon = len(earnings) > 0
 
-        # Market regime (SPY trend)
         spy_df = await fetch_ohlcv('SPY', 'daily')
         spy_trend = "bullish"
         if spy_df is not None and len(spy_df) > 20:
@@ -2724,99 +1954,12 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
             spy_20_ago = spy_df['close'].iloc[-20]
             spy_trend = "bullish" if spy_close > spy_20_ago else "bearish"
 
-        # Historical win rate
-        historical_win_rate = 0
-        similar_trades = await trades_collection.find({'user_id': str(ctx.author.id), 'status': 'CLOSED', 'symbol': symbol}).to_list(length=100)
-        if similar_trades:
-            wins = sum(1 for t in similar_trades if t.get('profit_pct', 0) > 0)
-            historical_win_rate = wins / len(similar_trades) * 100
-
-        # Calculate score
-        score = 0
-        reasons_bullish = []
-        reasons_bearish = []
-
-        if structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'up':
-            score += 25
-            reasons_bullish.append("✅ CHoCH UP detected – bullish reversal signal")
-        elif structure['last_event'] == 'BOS' and structure['last_event_direction'] == 'up':
-            score += 20
-            reasons_bullish.append("✅ BOS UP – uptrend continuing")
-        elif structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'down':
-            score -= 25
-            reasons_bearish.append("🔴 CHoCH DOWN – bearish reversal signal")
-        elif structure['last_event'] == 'BOS' and structure['last_event_direction'] == 'down':
-            score -= 20
-            reasons_bearish.append("🔴 BOS DOWN – downtrend continuing")
-
-        if adx > 25:
-            score += 15
-            reasons_bullish.append(f"✅ Strong trend (ADX: {adx:.1f})")
-        elif adx > 20:
-            score += 8
-            reasons_bullish.append(f"🟡 Moderate trend (ADX: {adx:.1f})")
-        else:
-            score -= 5
-            reasons_bearish.append(f"🔴 Weak trend (ADX: {adx:.1f}) – ranging market")
-
-        if 30 < rsi < 70:
-            score += 10
-            reasons_bullish.append(f"✅ RSI neutral ({rsi:.1f}) – room to run")
-        elif rsi < 30:
-            score += 5
-            reasons_bullish.append(f"🟢 RSI oversold ({rsi:.1f}) – potential bounce")
-        elif rsi > 70:
-            score -= 5
-            reasons_bearish.append(f"🔴 RSI overbought ({rsi:.1f}) – potential pullback")
-
-        ema_score = 0
-        if above_ema13: ema_score += 3
-        if above_ema50: ema_score += 3
-        if above_ema200: ema_score += 4
-        if ema13 > ema50 > ema200:
-            ema_score += 5
-            reasons_bullish.append("✅ EMAs in perfect bullish alignment (13 > 50 > 200)")
-        elif ema13 < ema50 < ema200:
-            ema_score -= 5
-            reasons_bearish.append("🔴 EMAs in bearish alignment (13 < 50 < 200)")
-        score += ema_score
-        if ema_score > 0 and "EMA" not in str(reasons_bullish):
-            reasons_bullish.append(f"✅ Price above {sum([above_ema13, above_ema50, above_ema200])}/3 major EMAs")
-
-        if volume_ratio > 1.5:
-            score += 10
-            reasons_bullish.append(f"✅ High volume ({volume_ratio:.1f}x avg) – strong participation")
-        elif volume_ratio > 1.2:
-            score += 5
-            reasons_bullish.append(f"🟡 Above average volume ({volume_ratio:.1f}x avg)")
-        elif volume_ratio < 0.7:
-            score -= 5
-            reasons_bearish.append(f"🔴 Low volume ({volume_ratio:.1f}x avg) – weak conviction")
-
-        if near_zone:
-            score += 5
-            reasons_bullish.append("✅ Price near demand zone support")
-
-        if unusual_flow:
-            score += 10
-            reasons_bullish.append("✅ Unusual call options activity detected – whale watching")
-
-        if earnings_soon:
-            score -= 15
-            reasons_bearish.append("⚠️ Earnings in next 7 days – consider waiting or hedging")
-
-        if spy_trend == "bullish":
-            score += 5
-            reasons_bullish.append("✅ SPY in uptrend (bullish market regime)")
-        else:
-            score -= 5
-            reasons_bearish.append("🔴 SPY in downtrend (bearish market regime)")
-
-        if historical_win_rate > 0:
-            hist_bonus = min(10, int(historical_win_rate / 10))
-            score += hist_bonus
-            reasons_bullish.append(f"📊 Historical win rate on {symbol}: {historical_win_rate:.0f}% ({hist_bonus} pt bonus)")
-
+        score, _ = await calculate_quick_score(df, symbol, timeframe)
+        if unusual_flow: score += 10
+        if earnings_soon: score -= 15
+        if spy_trend == "bullish": score += 5
+        else: score -= 5
+        if double_bottom and double_bottom['breakout']: score += 10
         score = max(0, min(100, score))
 
         if score >= 80:
@@ -2838,18 +1981,80 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
         embed = discord.Embed(title=f"📊 TRADE CONFIRMATION: {symbol} ({timeframe.upper()})",
                               description=f"Current Price: **${current_price:.2f}**\n\n**{recommendation}** (Score: {score}/100)",
                               color=rec_color, timestamp=datetime.now())
-        if reasons_bullish:
-            embed.add_field(name="🟢 Bullish Signals", value="\n".join(reasons_bullish[:8]), inline=False)
-        if reasons_bearish:
-            embed.add_field(name="🔴 Bearish Signals / Warnings", value="\n".join(reasons_bearish[:5]), inline=False)
+
+        three_q = moe_three_questions(df, signals)
+        embed.add_field(name="🧭 MOE'S THREE QUESTIONS (EMA READ)", value=three_q, inline=False)
+
+        if channel:
+            channel_text = (f"Floor (support):    ${channel['floor']:.2f}  (held {channel['floor_touches']}x)\n"
+                            f"Ceiling (resistance): ${channel['ceiling']:.2f}  (rejected {channel['ceiling_touches']}x)\n"
+                            f"Position in channel: {channel['zone']}\n"
+                            f"Channel status: {channel['status']}")
+            embed.add_field(name="📐 CHANNEL / SUPPORT-RESISTANCE", value=channel_text, inline=False)
+
+        if panic:
+            panic_text = (f"Price:      ${panic['price']:.2f} ({panic['label']})\n"
+                          f"Timeframe:  {panic['timeframe']}\n"
+                          f"Plan:       If daily close below ${panic['price']:.2f} →\n"
+                          f"            • Exit half position\n"
+                          f"            • Move stop to breakeven\n"
+                          f"            • Wait for retest before re-entering")
+            if not candle_closed:
+                panic_text += f"\n⚠️ Candle still open. Moe waits for CLOSE, not wick."
+            embed.add_field(name="🛑 PANIC LINE (PRE-WRITTEN PLAN)", value=panic_text, inline=False)
+
+        if double_bottom:
+            db_text = (f"First low: ${double_bottom['first_low']:.2f}\n"
+                       f"Second low: ${double_bottom['second_low']:.2f}\n"
+                       f"Neckline: ${double_bottom['neckline']:.2f}\n"
+                       f"Breakout: {'✅ YES' if double_bottom['breakout'] else '⏳ Not yet'}")
+            embed.add_field(name="🔻 DOUBLE BOTTOM ('Bullish W')", value=db_text, inline=False)
+
+        bullish = []
+        bearish = []
+        if signals['ema5_cross_above_13']: bullish.append("EMA5 ↑ EMA13")
+        if signals['ema13_cross_above_50']: bullish.append("EMA13 ↑ EMA50")
+        if signals['rsi_oversold']: bullish.append("RSI oversold")
+        if unusual_flow: bullish.append("Unusual call options activity")
+        if spy_trend == "bullish": bullish.append("SPY in uptrend")
+        if double_bottom and double_bottom['breakout']: bullish.append("Double bottom breakout")
+        if signals['ema5_cross_below_13']: bearish.append("EMA5 ↓ EMA13")
+        if signals['ema13_cross_below_50']: bearish.append("EMA13 ↓ EMA50")
+        if signals['rsi_overbought']: bearish.append("RSI overbought")
+        if earnings_soon: bearish.append("Earnings in next 7 days")
+        if spy_trend == "bearish": bearish.append("SPY in downtrend")
+        if channel and channel['broken_down']: bearish.append("Channel broken down")
+        if bullish:
+            embed.add_field(name="🟢 BULLISH SIGNALS", value="\n".join(f"✅ {b}" for b in bullish[:8]), inline=False)
+        if bearish:
+            embed.add_field(name="🔴 BEARISH / WARNINGS", value="\n".join(f"⚠️ {b}" for b in bearish[:6]), inline=False)
+
         if stop_loss and take_profit:
-            embed.add_field(name="🎯 Suggested Trade Parameters",
-                           value=f"**Action:** {rec_action}\n**Stop Loss:** ${stop_loss:.2f} ({((stop_loss - current_price)/current_price*100):+.1f}%)\n**Take Profit:** ${take_profit:.2f} ({((take_profit - current_price)/current_price*100):+.1f}%)\n**Risk/Reward:** {abs((take_profit - current_price)/(stop_loss - current_price)):.2f}", inline=False)
+            t1 = channel['ceiling'] if channel and channel['ceiling'] > current_price else take_profit
+            t2 = take_profit
+            plan_text = (f"Entry:        ${current_price:.2f}\n"
+                         f"Stop Loss:    ${stop_loss:.2f}  ({(stop_loss - current_price)/current_price*100:+.1f}%)\n"
+                         f"Target 1:     ${t1:.2f}  ({(t1 - current_price)/current_price*100:+.1f}%)\n"
+                         f"Target 2:     ${t2:.2f}  ({(t2 - current_price)/current_price*100:+.1f}%)\n"
+                         f"Risk/Reward:  {abs((t2 - current_price)/(stop_loss - current_price)):.2f}\n\n"
+                         f"Sell in pieces (Moe style):\n"
+                         f"• At Target 1 → sell 1/3, raise stop to entry\n"
+                         f"• At Target 2 → sell 1/3, trail stop\n"
+                         f"• Remainder → trail under 13 EMA\n\n"
+                         f"If wrong: exit immediately. Don't hold through confirmation.")
+            embed.add_field(name="🎯 TRADE PLAN (POSITION MANAGEMENT)", value=plan_text, inline=False)
         else:
-            embed.add_field(name="🎯 Suggested Action", value=rec_action, inline=False)
-        embed.add_field(name="📈 Signal Summary",
-                       value=f"• Structure: {structure['last_event'] or 'None'} {structure['last_event_direction'] or ''}\n• ADX: {adx:.1f} | RSI: {rsi:.1f}\n• Volume: {volume_ratio:.1f}x avg\n• EMAs: {'Bullish' if above_ema13 and above_ema50 else 'Mixed/Bearish'}\n• Market: SPY {spy_trend.upper()}", inline=False)
-        embed.set_footer(text="Use !structure, !strength, !zone for deeper analysis | Not financial advice")
+            embed.add_field(name="🎯 SUGGESTED ACTION", value=rec_action, inline=False)
+
+        summary = (f"• Structure: {structure['last_event'] or 'None'} {structure['last_event_direction'] or ''}\n"
+                   f"• ADX: {adx:.1f} | RSI: {rsi:.1f}\n"
+                   f"• Volume: {volume_ratio:.1f}x avg\n"
+                   f"• Trend: {signals['trend']}\n"
+                   f"• Market: SPY {spy_trend.upper()}")
+        embed.add_field(name="📈 SIGNAL SUMMARY", value=summary, inline=False)
+        web_url = get_tradingview_web_link(symbol)
+        embed.add_field(name="📊 TradingView", value=f"[Click here]({web_url})", inline=False)
+        embed.set_footer(text="Not financial advice. Verify with your own chart.")
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
@@ -2857,7 +2062,108 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = '4h'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# WATCHLIST COMMANDS
+# ANALYZE (light summary)
+# ====================
+@bot.command(name='analyze')
+async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        symbol = normalize_symbol(ticker)
+        if '/' in symbol:
+            await ctx.send("Analyze currently only available for stocks.")
+            return
+        valid_tfs = ['1h', '4h', 'daily', 'weekly']
+        if timeframe not in valid_tfs:
+            await ctx.send(f"Invalid timeframe. Use: {', '.join(valid_tfs)}")
+            return
+        df = await fetch_ohlcv(symbol, timeframe)
+        if df is None or df.empty:
+            await ctx.send(f"Could not fetch data for {symbol}.")
+            return
+        df = calculate_indicators(df)
+        signals = get_signals(df)
+        current_price = signals['price']
+        rsi = signals['rsi']
+        adx = ta.trend.adx(df['high'], df['low'], df['close'], window=14).iloc[-1]
+        structure = analyze_structure(df)
+        channel = detect_channel(df)
+        panic = compute_panic_line(df, signals, channel)
+        score, _ = await calculate_quick_score(df, symbol, timeframe)
+        rating = get_score_rating(score)
+        embed = discord.Embed(
+            title=f"⚡ Quick Analysis: {symbol} ({timeframe.upper()})",
+            description=f"Price: **${current_price:.2f}** · Score: **{score}/100** – {rating}",
+            color=get_score_color(score),
+            timestamp=datetime.now()
+        )
+        three_q = moe_three_questions(df, signals)
+        embed.add_field(name="🧭 MOE'S THREE QUESTIONS", value=three_q, inline=False)
+        if channel:
+            embed.add_field(name="📐 CHANNEL",
+                            value=f"Floor: ${channel['floor']:.2f} (held {channel['floor_touches']}x)\n"
+                                  f"Ceiling: ${channel['ceiling']:.2f} (rejected {channel['ceiling_touches']}x)\n"
+                                  f"{channel['zone']}",
+                            inline=False)
+        if panic:
+            embed.add_field(name="🛑 PANIC LINE",
+                            value=f"${panic['price']:.2f} ({panic['label']}) · **{panic['timeframe']}**\n"
+                                  f"If close below → exit half, move stop to breakeven",
+                            inline=False)
+        embed.add_field(name="Structure", value=f"{structure['last_event'] or 'None'} {structure['last_event_direction'] or ''}", inline=True)
+        embed.add_field(name="ADX", value=f"{adx:.1f}", inline=True)
+        embed.add_field(name="RSI", value=f"{rsi:.1f}", inline=True)
+        embed.add_field(name="Trend", value=structure['trend'].capitalize(), inline=True)
+        embed.set_footer(text="Use !confirm for full breakdown | !structure for chart")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# VERIFY
+# ====================
+@bot.command(name='verify')
+async def verify(ctx, ticker: str, timeframe: str = 'daily'):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        symbol = normalize_symbol(ticker)
+        if '/' in symbol:
+            await ctx.send("Verify currently only available for stocks.")
+            return
+        live_price = await get_stock_price(symbol)
+        df = await fetch_ohlcv(symbol, timeframe)
+        if df is None or df.empty:
+            await ctx.send(f"Could not fetch data for {symbol}.")
+            return
+        bot_price = df['close'].iloc[-1]
+        diff_pct = abs(live_price - bot_price) / live_price * 100 if live_price else 0
+        embed = discord.Embed(
+            title=f"🔍 Verify: {symbol} ({timeframe.upper()})",
+            color=0x00ff00 if diff_pct < 1 else 0xffff00 if diff_pct < 3 else 0xff0000,
+            timestamp=datetime.now()
+        )
+        embed.add_field(name="Live Price", value=f"${live_price:.2f}" if live_price else "N/A", inline=True)
+        embed.add_field(name="Bot Price", value=f"${bot_price:.2f}", inline=True)
+        embed.add_field(name="Difference", value=f"{diff_pct:.2f}%", inline=True)
+        if diff_pct < 1:
+            embed.add_field(name="✅ Status", value="Prices match – bot data is accurate.", inline=False)
+        elif diff_pct < 3:
+            embed.add_field(name="⚠️ Status", value="Minor difference – check after next candle close.", inline=False)
+        else:
+            embed.add_field(name="❌ Status", value="Large difference – data source may be stale.", inline=False)
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# WATCHLIST
 # ====================
 @bot.command(name='add')
 async def add_symbol(ctx, symbol):
@@ -2927,107 +2233,6 @@ async def list_watchlist(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# HELP COMMAND
-# ====================
-@bot.command(name='help')
-async def help_command(ctx):
-    try:
-        embed = discord.Embed(
-            title="📚 5-13-50 Trading Bot Commands",
-            description=(
-                "All commands use the prefix `!`\n\n"
-                "**SCAN & SIGNALS**\n"
-                "`!scan all [timeframe]` – Scan all watchlist symbols on a single timeframe\n"
-                "`!scan SYMBOL [timeframe]` – Scan a single symbol\n"
-                "`!signals` – Scan ENTIRE watchlist across ALL 7 timeframes\n"
-                "`!signal SYMBOL` – Multi‑timeframe report for a single symbol\n\n"
-                "**QUICK SCORE**\n"
-                "`!score` – Scan watchlist for high-probability setups (fast)\n"
-                "`!score NVDA` – Get quick score for a single symbol\n\n"
-                "**CONFIRMATION**\n"
-                "`!confirm SYMBOL [timeframe]` – Comprehensive trade confirmation score (0-100)\n\n"
-                "**NEWS & EVENTS**\n"
-                "`!news TICKER` – Company news with analyst ratings\n"
-                "`!worldnews` – Global headlines with AI sentiment analysis\n"
-                "`!upcoming TICKER` – Earnings, dividends, splits, expected move\n\n"
-                "**ZONES & STRUCTURE**\n"
-                "`!zone SYMBOL [timeframe]` – Demand zones with ITM option suggestions\n"
-                "`!structure SYMBOL [timeframe]` – BOS/CHoCH analysis with chart\n"
-                "`!structure all [timeframe]` – Scan watchlist for BOS/CHoCH\n\n"
-                "**TREND STRENGTH**\n"
-                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence\n\n"
-                "**TACO TRADE**\n"
-                "`!taco` – Trump trade signal\n\n"
-                "**OPTIONS FLOW**\n"
-                "`!flow TICKER` – Unusual options activity\n"
-                "`!scanflow` – Scan watchlist for unusual options\n\n"
-                "**BACKTESTING**\n"
-                "`!backtest SYMBOL [days=365]` – EMA crossover backtest\n\n"
-                "**FINVIZ SCANNER**\n"
-                "`!finviz_scan [filters]` – Custom Finviz scan\n"
-                "`!cheap_options` – Preset: $10-20, optionable, high volume\n"
-                "`!hype_stocks` – Preset: high relative volume, up 5%\n\n"
-                "**TRADE TRACKING**\n"
-                "`!track BUY SYMBOL [CALL/PUT strike] premium` – Record entry\n"
-                "`!track CLOSE SYMBOL price_or_percent` – Close trade\n"
-                "`!trades [symbol] [limit]` – List recent trades\n"
-                "`!performance [symbol] [days]` – Win rate and P&L stats\n\n"
-                "**WATCHLIST**\n"
-                "`!add SYMBOL` – Add to watchlist\n"
-                "`!remove SYMBOL` – Remove from watchlist\n"
-                "`!list` – Show watchlist\n\n"
-                "**UTILITY**\n"
-                "`!ping` – Test bot\n"
-                "`!stopscan` / `!cancel` – Stop ongoing scan\n"
-                "`!help` – This message\n\n"
-                "**TIMEFRAMES:** 5min, 15min, 30min, 1h, 4h, daily, weekly\n\n"
-                "💡 **Pro tip:** Use `!score` first to find candidates, then `!confirm` for final decision!"
-            ),
-            color=0x3498db
-        )
-        embed.set_footer(text="Use !help for this menu")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send("📚 Commands: !scan, !signals, !signal, !score, !confirm, !news, !worldnews, !upcoming, !zone, !structure, !strength, !taco, !finviz_scan, !cheap_options, !hype_stocks, !cheap_plays, !flow, !scanflow, !backtest, !track, !performance, !trades, !add, !remove, !list, !ping, !stopscan, !cancel")
-        print(f"Help command error: {e}")
-
-# ====================
-# TACO TRADE COMMAND
-# ====================
-@bot.command(name='taco')
-async def taco_trade(ctx):
-    if user_busy.get(ctx.author.id):
-        return
-    user_busy[ctx.author.id] = True
-    try:
-        await ctx.send("🌮 Checking Trump's latest Truth for TACO signal...")
-        trump_post = await fetch_latest_trump_post()
-        if not trump_post:
-            await ctx.send("❌ Could not fetch Trump's latest post. RSS feed may be down.")
-            return
-        analysis = analyze_trump_post(trump_post['text'])
-        embed = discord.Embed(title="🌮 TACO TRADE SIGNAL", description="**Trump Always Chickens Out** – trade the reversal", color=0xff6600, timestamp=datetime.now())
-        embed.add_field(name="📢 Latest Truth", value=f"> {trump_post['text'][:500]}{'…' if len(trump_post['text'])>500 else ''}", inline=False)
-        embed.add_field(name="📅 Time", value=trump_post['timestamp'], inline=True)
-        embed.add_field(name="📊 Sentiment", value=analysis['sentiment'], inline=True)
-        embed.add_field(name="🎲 TACO Probability", value=analysis['taco_probability'], inline=False)
-        embed.add_field(name="🎯 Affected Sectors", value=analysis['affected_sectors'], inline=True)
-        embed.add_field(name="💎 Suggested Stocks", value=analysis['suggested_stocks'], inline=True)
-        if "Bearish" in analysis['sentiment'] and "High" in analysis['taco_probability']:
-            embed.add_field(name="✅ TRADE ACTION", value="**BUY CALLS** on the suggested stocks.\n• Wait for the market to dip on the threat.\n• Look for a **flat bottom (bullish pennant)** on the 4h chart.\n• Enter when price breaks above descending resistance.\n• Set stop loss just below the flat support.\n• Target: +10‑20% move when Trump backtracks.\nUse `!structure SYMBOL` to see the chart.", inline=False)
-        elif "Bullish" in analysis['sentiment']:
-            embed.add_field(name="✅ TRADE ACTION", value="**SELL / TAKE PROFITS** on the suggested stocks.\n• Trump is talking peace – the rally may end soon.\n• Consider selling calls or buying puts after a bounce.\n• Wait for a CHoCH down on the 4h chart.\nUse `!structure SYMBOL` to confirm reversal.", inline=False)
-        else:
-            embed.add_field(name="⏳ TRADE ACTION", value="No clear TACO signal yet. **Monitor** for threats or peace talks.\nWhen you see a threat, prepare to buy dips. When you see peace talks, prepare to sell.\nUse `!worldnews` for broader context.", inline=False)
-        embed.add_field(name="🔗 Link", value=f"[View on Truth Social]({trump_post['url']})", inline=False)
-        embed.set_footer(text="TACO = Trump Always Chickens Out • Not financial advice")
-        await ctx.send(embed=embed)
-    except Exception as e:
-        await ctx.send(f"❌ Error: {str(e)}")
-    finally:
-        user_busy[ctx.author.id] = False
-
-# ====================
 # EVENT HANDLERS
 # ====================
 @bot.event
@@ -3067,99 +2272,59 @@ async def stop_scan(ctx):
 async def cancel_scan(ctx):
     await stop_scan(ctx)
 
-async def send_symbol_with_chart(ctx, symbol, df, timeframe):
-    df_calc = calculate_indicators(df)
-    signals = get_signals(df_calc)
-    peg_str = None
-    if '/' not in symbol:
-        _, peg_str = await get_peg_ratio(symbol)
-    embed = format_embed(symbol, signals, timeframe, peg_str=peg_str)
+# ====================
+# HELP
+# ====================
+@bot.command(name='help')
+async def help_command(ctx):
     try:
-        chart_buffer = generate_chart_image(df, symbol, timeframe)
-        if chart_buffer:
-            file = discord.File(chart_buffer, filename='chart.png')
-            embed.set_image(url='attachment://chart.png')
-            await ctx.send(embed=embed, file=file)
-        else:
-            await ctx.send(embed=embed)
-    except Exception as e:
-        print(f"Error: {e}")
+        embed = discord.Embed(
+            title="📚 5-13-50 Trading Bot Commands",
+            description=(
+                "All commands use the prefix `!`\n\n"
+                "**SCAN & SIGNALS**\n"
+                "`!score all [timeframe]` – Fast scan for candidates\n"
+                "`!score SYMBOL [timeframe]` – Score a single symbol\n"
+                "`!signals` – Multi-timeframe scan of entire watchlist\n"
+                "`!signal SYMBOL` – Multi-timeframe report for a single symbol\n"
+                "`!scan SYMBOL [timeframe]` – Detailed single-symbol scan (chart + EMAs + 3 questions)\n"
+                "`!scan all [timeframe]` – Detailed scan of entire watchlist\n\n"
+                "**CONFIRMATION**\n"
+                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (3 questions + channel + panic line + plan)\n"
+                "`!analyze SYMBOL [timeframe]` – Quick summary (3 questions + panic line)\n\n"
+                "**STRUCTURE & STRENGTH**\n"
+                "`!structure SYMBOL [timeframe]` – BOS/CHoCH analysis with chart\n"
+                "`!structure all [timeframe]` – Scan watchlist for BOS/CHoCH\n"
+                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence\n\n"
+                "**OPTIONS FLOW**\n"
+                "`!flow TICKER` – Unusual options activity\n"
+                "`!scanflow` – Scan watchlist for unusual options\n\n"
+                "**EVENTS & VERIFY**\n"
+                "`!upcoming TICKER` – Earnings, dividends, splits, expected move\n"
+                "`!verify SYMBOL [timeframe]` – Cross-check live price vs bot\n\n"
+                "**BACKTESTING**\n"
+                "`!backtest SYMBOL [days=365]` – EMA crossover backtest\n\n"
+                "**WATCHLIST**\n"
+                "`!add SYMBOL` – Add to watchlist\n"
+                "`!remove SYMBOL` – Remove from watchlist\n"
+                "`!list` – Show watchlist\n\n"
+                "**UTILITY**\n"
+                "`!ping` – Test bot\n"
+                "`!stopscan` / `!cancel` – Stop ongoing scan\n"
+                "`!help` – This message\n\n"
+                "**TIMEFRAMES:** 5min, 15min, 30min, 1h, 4h, daily, weekly (default = daily)\n\n"
+                "💡 **Moe-style flow:** `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`"
+            ),
+            color=0x3498db
+        )
+        embed.set_footer(text="Use !help for this menu")
         await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send("📚 Use !help for the command list.")
+        print(f"Help command error: {e}")
 
 # ====================
-# TRUMP / TACO FUNCTIONS
-# ====================
-async def fetch_latest_trump_post():
-    feeds = ["https://trumpstruth.org/feed", "https://truthsocial.rss.simple-web.org/feed.xml"]
-    for url in feeds:
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-                async with session.get(url) as resp:
-                    if resp.status != 200:
-                        continue
-                    text = await resp.text()
-                    root = ET.fromstring(text)
-                    item = root.find('.//item')
-                    if item is not None:
-                        return {'text': item.find('title').text, 'timestamp': item.find('pubDate').text, 'url': item.find('link').text}
-                    entry = root.find('.//{http://www.w3.org/2005/Atom}entry')
-                    if entry is not None:
-                        return {'text': entry.find('{http://www.w3.org/2005/Atom}title').text,
-                                'timestamp': entry.find('{http://www.w3.org/2005/Atom}updated').text,
-                                'url': entry.find('{http://www.w3.org/2005/Atom}link').get('href')}
-        except Exception as e:
-            print(f"Error with feed {url}: {e}")
-            continue
-    return None
-
-def analyze_trump_post(post_text):
-    text_lower = post_text.lower()
-    threat_keywords = ['tariff', 'sanction', 'war', 'military', 'bomb', 'strike', 'deadline', 'penalty', 'tax', 'duty', 'ban', 'restrict', 'withdraw']
-    backtrack_keywords = ['exemption', 'delay', 'postpone', 'review', 'negotiate', 'deal', 'agreement', 'temporary', 'exception', 'reconsider']
-    has_threat = any(kw in text_lower for kw in threat_keywords)
-    has_backtrack = any(kw in text_lower for kw in backtrack_keywords)
-    if has_threat and not has_backtrack:
-        sentiment = "🔴 Bearish"
-        taco_prob = "High (expected market dip & reversal)"
-        advice = "TACO play likely. Watch for dip – DO NOT buy puts. Wait for dip to buy calls."
-    elif has_threat and has_backtrack:
-        sentiment = "🟡 Mixed (threat with caveats)"
-        taco_prob = "Medium – possible backtrack"
-        advice = "Monitor for clarification. Could swing either way."
-    elif any(word in text_lower for word in ['good', 'great', 'deal', 'agreement']):
-        sentiment = "🟢 Bullish"
-        taco_prob = "Low – positive news"
-        advice = "Potential rally. Check related sectors."
-    else:
-        sentiment = "⚪ Neutral"
-        taco_prob = "Low – no clear threat or positive"
-        advice = "No immediate TACO signal."
-    sectors = []
-    stocks = []
-    if 'tariff' in text_lower or 'trade' in text_lower:
-        sectors.extend(['Industrials', 'Consumer Goods'])
-        stocks.extend(['CAT', 'DE', 'F', 'GM', 'WMT', 'TGT'])
-    if 'china' in text_lower:
-        sectors.append('China exposure')
-        stocks.extend(['BABA', 'JD', 'NIO', 'FXI', 'KWEB'])
-    if 'oil' in text_lower or 'energy' in text_lower:
-        sectors.append('Energy')
-        stocks.extend(['XOM', 'CVX', 'OXY', 'USO'])
-    if 'military' in text_lower or 'defense' in text_lower:
-        sectors.append('Defense')
-        stocks.extend(['LMT', 'NOC', 'GD', 'RTX'])
-    if 'iran' in text_lower or 'middle east' in text_lower:
-        sectors.append('Geopolitical risk')
-        stocks.extend(['XOM', 'CVX', 'LMT', 'NOC'])
-    sectors = list(dict.fromkeys(sectors))
-    stocks = list(dict.fromkeys(stocks))[:5]
-    return {'sentiment': sentiment, 'taco_probability': taco_prob,
-            'affected_sectors': ', '.join(sectors) if sectors else 'General market',
-            'suggested_stocks': ', '.join([f"${s}" for s in stocks]) if stocks else '$SPY, $QQQ',
-            'advice': advice}
-
-# ====================
-# MAIN ENTRY POINT
+# MAIN
 # ====================
 async def main():
     asyncio.create_task(start_web_server())
