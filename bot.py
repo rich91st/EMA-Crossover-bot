@@ -288,7 +288,7 @@ async def fetch_ohlcv(symbol, timeframe):
                 tf, mult = tf_map[timeframe]
                 try:
                     client = CryptoHistoricalDataClient()
-                    alpaca_symbol = symbol.replace('/', '')
+                    alpaca_symbol = symbol.
                     request = CryptoBarsRequest(symbol_or_symbols=alpaca_symbol, timeframe=tf,
                                                 timeframe_multiplier=mult, start=now - timedelta(days=60), end=now)
                     bars = await asyncio.to_thread(client.get_crypto_bars, request)
