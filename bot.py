@@ -1,6 +1,3 @@
-import os
-print(f"Running file: {os.path.abspath(__file__)}")
-print("Version: MOE_THREE_QUESTIONS_V2")
 import discord
 from discord.ext import commands
 import aiohttp
@@ -288,7 +285,7 @@ async def fetch_ohlcv(symbol, timeframe):
                 tf, mult = tf_map[timeframe]
                 try:
                     client = CryptoHistoricalDataClient()
-                    alpaca_symbol = symbol.
+                    alpaca_symbol = symbol  # Fixed: keep BTC/USD format for Alpaca crypto
                     request = CryptoBarsRequest(symbol_or_symbols=alpaca_symbol, timeframe=tf,
                                                 timeframe_multiplier=mult, start=now - timedelta(days=60), end=now)
                     bars = await asyncio.to_thread(client.get_crypto_bars, request)
