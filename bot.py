@@ -36,6 +36,7 @@ MONGODB_URI = os.getenv('MONGODB_URI')
 PORT = int(os.getenv('PORT', 10000))
 ALPACA_API_KEY = os.getenv('ALPACA_API_KEY')
 ALPACA_SECRET_KEY = os.getenv('ALPACA_SECRET_KEY')
+FRED_API_KEY = os.getenv('FRED_API_KEY')
 
 client = motor.motor_asyncio.AsyncIOMotorClient(MONGODB_URI)
 db = client['trading_bot']
@@ -77,6 +78,7 @@ class RateLimiter:
 twelvedata_limiter = RateLimiter(max_calls=8, period=60)
 finnhub_limiter = RateLimiter(max_calls=60, period=60)
 coingecko_limiter = RateLimiter(max_calls=30, period=60)
+fred_limiter = RateLimiter(max_calls=100, period=60)
 
 # ====================
 # WEB SERVER
@@ -285,7 +287,7 @@ async def fetch_ohlcv(symbol, timeframe):
                 tf, mult = tf_map[timeframe]
                 try:
                     client = CryptoHistoricalDataClient()
-                    alpaca_symbol = symbol  # Fixed: keep BTC/USD format for Alpaca crypto
+                    alpaca_symbol = symbol
                     request = CryptoBarsRequest(symbol_or_symbols=alpaca_symbol, timeframe=tf,
                                                 timeframe_multiplier=mult, start=now - timedelta(days=60), end=now)
                     bars = await asyncio.to_thread(client.get_crypto_bars, request)
@@ -298,6 +300,133 @@ async def fetch_ohlcv(symbol, timeframe):
     if df is not None and not df.empty:
         data_cache[cache_key] = (df, now + CACHE_DURATION)
     return df
+
+async def fetch_fred_series(series_id, limit=1):
+    """Fetch latest value from FRED API"""
+    if not FRED_API_KEY:
+        return None
+    url = f"https://api.stlouisfed.org/fred/series/observations"
+    params = {
+        'series_id': series_id,
+        'api_key': FRED_API_KEY,
+        'file_type': 'json',
+        'sort_order': 'desc',
+        'limit': limit,
+        'observation_start': (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
+    }
+    await fred_limiter.wait_if_needed()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(url, params=params) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                obs = data.get('observations', [])
+                if not obs:
+                    return None
+                # Return list of (date, value) for valid numeric values
+                results = []
+                for o in obs:
+                    try:
+                        v = float(o['value'])
+                        results.append((o['date'], v))
+                    except (ValueError, KeyError):
+                        continue
+                return results
+    except Exception as e:
+        print(f"FRED fetch failed for {series_id}: {e}")
+        return None
+
+async def fetch_market_regime():
+    """Fetch all tripwire data and compute regime"""
+    regime = {
+        'junk_spread': None,
+        'junk_spread_status': 'unknown',
+        'treasury_10y': None,
+        'treasury_10y_status': 'unknown',
+        'vix': None,
+        'vix_status': 'unknown',
+        'private_credit': 'manual',
+        'tripwires_tripped': 0,
+        'tripwires_total': 2,
+        'regime': 'UNKNOWN',
+        'regime_color': 0x888888,
+        'flashing_count': 0,
+        'signs': []
+    }
+
+    # 1. Junk bond spread (FRED: BAMLH0A0HYM2, in percent)
+    junk_data = await fetch_fred_series('BAMLH0A0HYM2', limit=5)
+    if junk_data:
+        latest_spread = junk_data[0][1]
+        regime['junk_spread'] = latest_spread
+        if latest_spread >= 5.0:
+            regime['junk_spread_status'] = 'FLASHING'
+            regime['tripwires_tripped'] += 1
+        elif latest_spread >= 4.0:
+            regime['junk_spread_status'] = 'WATCH'
+        else:
+            regime['junk_spread_status'] = 'CALM'
+
+    # 2. 10Y Treasury yield (yfinance ^TNX)
+    try:
+        tnx = yf.Ticker('^TNX')
+        hist = tnx.history(period='5d')
+        if not hist.empty:
+            yield_10y = float(hist['Close'].iloc[-1])
+            regime['treasury_10y'] = yield_10y
+            if yield_10y >= 5.31:
+                regime['treasury_10y_status'] = 'FLASHING'
+                regime['tripwires_tripped'] += 1
+            elif yield_10y >= 5.0:
+                regime['treasury_10y_status'] = 'WATCH'
+            else:
+                regime['treasury_10y_status'] = 'CALM'
+    except Exception as e:
+        print(f"10Y Treasury fetch failed: {e}")
+
+    # 3. VIX
+    try:
+        vix = yf.Ticker('^VIX')
+        hist = vix.history(period='5d')
+        if not hist.empty:
+            vix_val = float(hist['Close'].iloc[-1])
+            regime['vix'] = vix_val
+            if vix_val >= 30:
+                regime['vix_status'] = 'FLASHING'
+            elif vix_val >= 22:
+                regime['vix_status'] = 'WATCH'
+            else:
+                regime['vix_status'] = 'CALM'
+    except Exception as e:
+        print(f"VIX fetch failed: {e}")
+
+    # 4. Private credit (manual — always "manual")
+    regime['private_credit'] = 'MANUAL (check end of March)'
+
+    # Compute regime based on tripwires
+    if regime['tripwires_tripped'] >= 2:
+        regime['regime'] = 'CRASH-READY'
+        regime['regime_color'] = 0xff0000
+    elif regime['tripwires_tripped'] == 1:
+        regime['regime'] = 'CAUTION'
+        regime['regime_color'] = 0xffff00
+    elif regime['junk_spread'] is not None:
+        regime['regime'] = 'BOOM-READY'
+        regime['regime_color'] = 0x00ff00
+
+    # 5-sign checklist (Moe's latest video)
+    signs = [
+        {'name': 'Something new (AI)', 'status': 'FLASHING', 'detail': 'AI debt $1.1T, $1T bank exposure'},
+        {'name': 'Prices stretched', 'status': 'FLASHING', 'detail': 'CAPE 38, Buffett 210%, top10 39%'},
+        {'name': 'Leverage', 'status': 'FLASHING', 'detail': 'Margin debt $1.36T, Nov drop $87.6B'},
+        {'name': 'Wired into system', 'status': 'WATCH', 'detail': 'Private credit $1.5T, 4 qtrs blocked'},
+        {'name': 'Confidence cracks', 'status': 'WATCH', 'detail': 'Junk spread 3.71%, VIX ~20'},
+    ]
+    regime['signs'] = signs
+    regime['flashing_count'] = sum(1 for s in signs if s['status'] == 'FLASHING')
+
+    return regime
 
 async def fetch_analyst_ratings(symbol, limit=3):
     url = "https://finnhub.io/api/v1/stock/recommendation"
@@ -1880,7 +2009,131 @@ async def scan(ctx, target: str = 'all', timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# CONFIRM (Moe-style full breakdown - stocks AND crypto)
+# REGIME COMMAND (NEW — Moe's 5 signs + tripwires)
+# ====================
+@bot.command(name='regime')
+async def market_regime(ctx):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        await ctx.send("🌍 Fetching market regime (Moe's 5 signs + tripwires)...")
+        regime = await fetch_market_regime()
+
+        embed = discord.Embed(
+            title="🌍 MARKET REGIME — MOE'S 5 SIGNS CHECKLIST",
+            description=f"**Regime: {regime['regime']}**",
+            color=regime['regime_color'],
+            timestamp=datetime.now()
+        )
+
+        # 5 signs
+        signs_text = ""
+        for i, s in enumerate(regime['signs'], 1):
+            emoji = "🔴" if s['status'] == 'FLASHING' else "🟡" if s['status'] == 'WATCH' else "🟢"
+            signs_text += f"{i}. {emoji} **{s['name']}** — {s['status']}\n   {s['detail']}\n\n"
+        add_field_safe(embed, "📋 5-SIGN CHECKLIST", signs_text, inline=False)
+
+        # Tripwires
+        tw_text = ""
+        if regime['junk_spread'] is not None:
+            j_emoji = "🔴" if regime['junk_spread_status'] == 'FLASHING' else "🟡" if regime['junk_spread_status'] == 'WATCH' else "🟢"
+            tw_text += f"{j_emoji} **Junk bond spread**: {regime['junk_spread']:.2f}%  (threshold 5%) — {regime['junk_spread_status']}\n"
+        else:
+            tw_text += "⚪ **Junk bond spread**: N/A (FRED key needed)\n"
+        if regime['treasury_10y'] is not None:
+            t_emoji = "🔴" if regime['treasury_10y_status'] == 'FLASHING' else "🟡" if regime['treasury_10y_status'] == 'WATCH' else "🟢"
+            tw_text += f"{t_emoji} **10Y Treasury**: {regime['treasury_10y']:.2f}%  (threshold 5.31%) — {regime['treasury_10y_status']}\n"
+        else:
+            tw_text += "⚪ **10Y Treasury**: N/A\n"
+        tw_text += f"⚪ **Private credit**: {regime['private_credit']}\n"
+        if regime['vix'] is not None:
+            v_emoji = "🔴" if regime['vix_status'] == 'FLASHING' else "🟡" if regime['vix_status'] == 'WATCH' else "🟢"
+            tw_text += f"{v_emoji} **VIX**: {regime['vix']:.1f} — {regime['vix_status']}\n"
+        tw_text += f"\n**Tripwires tripped: {regime['tripwires_tripped']} / 2 auto-checkable**"
+        add_field_safe(embed, "🚨 TRIPWIRES", tw_text, inline=False)
+
+        # Moe's stance
+        stance = (
+            "• Not selling everything\n"
+            "• Adding QNDX weekly (dollar-cost averaging)\n"
+            "• No margin (too much borrowed money in market)\n"
+            "• Cherry-picking a few high-conviction stocks\n"
+            "• Watching 3 tripwires, not headlines"
+        )
+        embed.add_field(name="📋 MOE'S CURRENT STANCE", value=stance, inline=False)
+
+        # Counter-argument
+        counter = (
+            "• Big tech has real profits (NVDA 55%, MSFT 40%, AAPL 27%)\n"
+            "• S&P still up ~6.7% YTD\n"
+            "• Banks stronger than 2008\n"
+            "• Dec 15→18: S&P +6% in 3 days — panic sellers missed it\n"
+            "• Moe: \"Biggest up days happen in scariest stretches\""
+        )
+        embed.add_field(name="⚖️ COUNTER-ARGUMENT (why not to panic)", value=counter, inline=False)
+
+        # Next Fed dates
+        embed.add_field(name="📅 NEXT FED DATES", value="**Jan 27** · **Mar 17** · **End of March** (private credit windows)", inline=False)
+        embed.set_footer(text="Educational content only, not financial advice. Data: FRED + yfinance")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# TRIPWIRES COMMAND (NEW — focused check)
+# ====================
+@bot.command(name='tripwires')
+async def tripwires_cmd(ctx):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        await ctx.send("🚨 Checking Moe's 3 tripwires...")
+        regime = await fetch_market_regime()
+
+        embed = discord.Embed(
+            title="🚨 TRIPWIRES (Moe's Crash Signals)",
+            description=f"**Status: {regime['regime']}** — {regime['tripwires_tripped']} of 2 auto-tripwires tripped",
+            color=regime['regime_color'],
+            timestamp=datetime.now()
+        )
+
+        tw_text = ""
+        if regime['junk_spread'] is not None:
+            j_emoji = "🔴" if regime['junk_spread_status'] == 'FLASHING' else "🟡" if regime['junk_spread_status'] == 'WATCH' else "🟢"
+            tw_text += f"{j_emoji} **Junk bond spread**: {regime['junk_spread']:.2f}%\n   Threshold: **5.0%** (close above = FLASHING)\n   Status: {regime['junk_spread_status']}\n\n"
+        else:
+            tw_text += "⚪ **Junk bond spread**: N/A (FRED key needed)\n\n"
+        if regime['treasury_10y'] is not None:
+            t_emoji = "🔴" if regime['treasury_10y_status'] == 'FLASHING' else "🟡" if regime['treasury_10y_status'] == 'WATCH' else "🟢"
+            tw_text += f"{t_emoji} **10Y Treasury**: {regime['treasury_10y']:.2f}%\n   Threshold: **5.31%** (break above = FLASHING)\n   Status: {regime['treasury_10y_status']}\n\n"
+        else:
+            tw_text += "⚪ **10Y Treasury**: N/A\n\n"
+        tw_text += "⚪ **Private credit**: MANUAL\n   Check end of March (withdrawal windows)\n"
+        add_field_safe(embed, "TRIPWIRE STATUS", tw_text, inline=False)
+
+        # Crash sequence
+        sequence = (
+            "Rates climbing → AI debt stressed → private credit blocking\n"
+            "→ junk spread > 5% → margin calls → forced selling\n\n"
+            "This is the 1929 / 1987 / 2008 loop.\n"
+            "If 2+ tripwires trip: reduce size, raise stops."
+        )
+        embed.add_field(name="⚠️ CRASH SEQUENCE (if it starts)", value=sequence, inline=False)
+
+        embed.add_field(name="📅 NEXT DATES", value="Jan 27 (Fed) · Mar 17 (Fed) · End of March (private credit)", inline=False)
+        embed.set_footer(text="FRED + yfinance data. Not financial advice.")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# CONFIRM (Moe-style full breakdown - stocks AND crypto + regime)
 # ====================
 @bot.command(name='confirm')
 async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
@@ -1919,7 +2172,6 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         current_volume = df['volume'].iloc[-1]
         volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1
 
-        # Options flow (stocks only)
         unusual_flow = False
         if not is_crypto:
             try:
@@ -1938,13 +2190,11 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
             except:
                 pass
 
-        # Earnings (stocks only)
         earnings_soon = False
         if not is_crypto:
             earnings = await fetch_earnings_upcoming(symbol, days=7)
             earnings_soon = len(earnings) > 0
 
-        # Market regime: SPY for stocks, BTC for crypto
         if is_crypto:
             btc_df = await fetch_ohlcv('BTC/USD', 'daily')
             market_trend = "bullish"
@@ -1962,12 +2212,18 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
                 spy_20_ago = spy_df['close'].iloc[-20]
                 market_trend = "bullish" if spy_close > spy_20_ago else "bearish"
 
+        # Market regime (Moe's 5 signs + tripwires)
+        regime = await fetch_market_regime()
+
         score, _ = await calculate_quick_score(df, symbol, timeframe)
         if unusual_flow: score += 10
         if earnings_soon: score -= 15
         if market_trend == "bullish": score += 5
         else: score -= 5
         if double_bottom and double_bottom['breakout']: score += 10
+        # Regime modifier
+        if regime['regime'] == 'CRASH-READY': score -= 15
+        elif regime['regime'] == 'CAUTION': score -= 5
         score = max(0, min(100, score))
 
         if score >= 80:
@@ -1990,6 +2246,15 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         embed = discord.Embed(title=f"📊 TRADE CONFIRMATION: {symbol} ({timeframe.upper()})",
                               description=f"Current Price: **${current_price:.2f}**\n\n**{recommendation}** (Score: {score}/100)",
                               color=rec_color, timestamp=datetime.now())
+
+        # Market regime (short version)
+        regime_emoji = "🔴" if regime['regime'] == 'CRASH-READY' else "🟡" if regime['regime'] == 'CAUTION' else "🟢"
+        regime_text = (
+            f"{regime_emoji} **{regime['regime']}** — {regime['flashing_count']}/5 signs flashing\n"
+            f"Tripwires tripped: {regime['tripwires_tripped']}/2 auto\n"
+            f"Next Fed: Jan 27 · Mar 17"
+        )
+        embed.add_field(name="🌍 MARKET REGIME", value=regime_text, inline=False)
 
         three_q = moe_three_questions(df, signals)
         embed.add_field(name="🧭 MOE'S THREE QUESTIONS (EMA READ)", value=three_q, inline=False)
@@ -2071,7 +2336,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# ANALYZE (light summary - stocks AND crypto)
+# ANALYZE (light summary - stocks AND crypto + regime)
 # ====================
 @bot.command(name='analyze')
 async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2123,7 +2388,11 @@ async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
         embed.add_field(name="ADX", value=f"{adx:.1f}", inline=True)
         embed.add_field(name="RSI", value=f"{rsi:.1f}", inline=True)
         embed.add_field(name="Trend", value=structure['trend'].capitalize(), inline=True)
-        embed.set_footer(text=f"{type_label} · Use !confirm for full breakdown | !structure for chart")
+        # Short regime line
+        regime = await fetch_market_regime()
+        regime_emoji = "🔴" if regime['regime'] == 'CRASH-READY' else "🟡" if regime['regime'] == 'CAUTION' else "🟢"
+        embed.add_field(name="🌍 MARKET REGIME", value=f"{regime_emoji} {regime['regime']} · {regime['flashing_count']}/5 signs flashing", inline=False)
+        embed.set_footer(text=f"{type_label} · Use !confirm for full breakdown | !regime for full checklist")
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
@@ -2296,12 +2565,15 @@ async def help_command(ctx):
                 "`!scan SYMBOL [timeframe]` – Detailed single-symbol scan (chart + EMAs + 3 questions)\n"
                 "`!scan all [timeframe]` – Detailed scan of entire watchlist\n\n"
                 "**CONFIRMATION**\n"
-                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (works for stocks + crypto)\n"
+                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (works for stocks + crypto, includes market regime)\n"
                 "`!analyze SYMBOL [timeframe]` – Quick summary (works for stocks + crypto)\n\n"
+                "**MARKET REGIME (NEW)**\n"
+                "`!regime` – Moe's 5-sign crash checklist + tripwires + stance + counter-argument\n"
+                "`!tripwires` – Focused check on Moe's 3 tripwires\n\n"
                 "**STRUCTURE & STRENGTH**\n"
                 "`!structure SYMBOL [timeframe]` – BOS/CHoCH analysis with chart\n"
                 "`!structure all [timeframe]` – Scan watchlist for BOS/CHoCH\n"
-                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence (stocks + crypto)\n\n"
+                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence\n\n"
                 "**OPTIONS FLOW**\n"
                 "`!flow TICKER` – Unusual options activity (stocks only)\n"
                 "`!scanflow` – Scan watchlist for unusual options (stocks only)\n\n"
@@ -2319,7 +2591,7 @@ async def help_command(ctx):
                 "`!stopscan` / `!cancel` – Stop ongoing scan\n"
                 "`!help` – This message\n\n"
                 "**TIMEFRAMES:** 5min, 15min, 30min, 1h, 4h, daily, weekly (default = daily)\n\n"
-                "💡 **Moe-style flow:** `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`\n\n"
+                "💡 **Moe-style flow:** `!regime` → `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`\n\n"
                 "🪙 **Crypto:** use `BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `PEPE`, `LINK` — auto-converts to `BTC/USD` etc."
             ),
             color=0x3498db
