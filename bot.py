@@ -1222,9 +1222,6 @@ async def market_structure(ctx, ticker: str, timeframe: str = 'daily'):
             await ctx.send(embed=embed)
             return
         symbol = normalize_symbol(ticker)
-        if '/' in symbol:
-            await ctx.send("Market structure analysis is currently only available for stocks.")
-            return
         if timeframe.lower() == '4hr':
             timeframe = '4h'
         valid_timeframes = ['1h', '4h', 'daily', 'weekly']
@@ -1296,9 +1293,6 @@ async def trend_strength(ctx, ticker: str, timeframe: str = 'daily'):
     user_busy[ctx.author.id] = True
     try:
         symbol = normalize_symbol(ticker)
-        if '/' in symbol:
-            await ctx.send("Crypto not supported for strength analysis yet.")
-            return
         valid_tfs = ['1h', '4h', 'daily']
         if timeframe not in valid_tfs:
             await ctx.send(f"Invalid timeframe. Use: 1h, 4h, daily")
@@ -1362,6 +1356,9 @@ async def upcoming_events(ctx, ticker: str):
             return
         last_command_time[ctx.author.id] = now
         symbol = ticker.upper()
+        if '/' in symbol:
+            await ctx.send("Upcoming events are only available for stocks (crypto has no earnings/dividends).")
+            return
         await ctx.send(f"🔍 Fetching upcoming events for **{symbol}**...")
         stock = yf.Ticker(symbol)
         earnings_list = []
@@ -1664,9 +1661,6 @@ async def quick_score(ctx, target: str = None, timeframe: str = 'daily'):
 
         if target and target.lower() != 'all':
             symbol = normalize_symbol(target)
-            if '/' in symbol:
-                await ctx.send("Score analysis currently only available for stocks.")
-                return
             await ctx.send(f"📊 Calculating score for **{symbol}** ({timeframe})...")
             df = await fetch_ohlcv(symbol, timeframe)
             if df is None or df.empty:
@@ -1886,7 +1880,7 @@ async def scan(ctx, target: str = 'all', timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# CONFIRM (Moe-style full breakdown)
+# CONFIRM (Moe-style full breakdown - stocks AND crypto)
 # ====================
 @bot.command(name='confirm')
 async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
@@ -1901,9 +1895,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         last_command_time[ctx.author.id] = now
 
         symbol = normalize_symbol(ticker)
-        if '/' in symbol:
-            await ctx.send("Confirmation analysis currently only available for stocks.")
-            return
+        is_crypto = '/' in symbol
 
         await ctx.send(f"🔍 Running comprehensive trade confirmation for **{symbol}** ({timeframe})...")
 
@@ -1927,43 +1919,59 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         current_volume = df['volume'].iloc[-1]
         volume_ratio = current_volume / avg_volume if avg_volume > 0 else 1
 
+        # Options flow (stocks only)
         unusual_flow = False
-        try:
-            expirations = get_key_expirations(symbol)
-            for exp_str, dte, label in expirations[:1]:
-                stock = yf.Ticker(symbol)
-                opt_chain = stock.option_chain(exp_str)
-                calls = opt_chain.calls
-                if not calls.empty:
-                    for _, opt in calls.iterrows():
-                        volume = opt.get('volume', 0)
-                        oi = opt.get('openInterest', 0)
-                        if oi > 0 and volume / oi > 1.5:
-                            unusual_flow = True
-                            break
-        except:
-            pass
+        if not is_crypto:
+            try:
+                expirations = get_key_expirations(symbol)
+                for exp_str, dte, label in expirations[:1]:
+                    stock = yf.Ticker(symbol)
+                    opt_chain = stock.option_chain(exp_str)
+                    calls = opt_chain.calls
+                    if not calls.empty:
+                        for _, opt in calls.iterrows():
+                            volume = opt.get('volume', 0)
+                            oi = opt.get('openInterest', 0)
+                            if oi > 0 and volume / oi > 1.5:
+                                unusual_flow = True
+                                break
+            except:
+                pass
 
-        earnings = await fetch_earnings_upcoming(symbol, days=7)
-        earnings_soon = len(earnings) > 0
+        # Earnings (stocks only)
+        earnings_soon = False
+        if not is_crypto:
+            earnings = await fetch_earnings_upcoming(symbol, days=7)
+            earnings_soon = len(earnings) > 0
 
-        spy_df = await fetch_ohlcv('SPY', 'daily')
-        spy_trend = "bullish"
-        if spy_df is not None and len(spy_df) > 20:
-            spy_close = spy_df['close'].iloc[-1]
-            spy_20_ago = spy_df['close'].iloc[-20]
-            spy_trend = "bullish" if spy_close > spy_20_ago else "bearish"
+        # Market regime: SPY for stocks, BTC for crypto
+        if is_crypto:
+            btc_df = await fetch_ohlcv('BTC/USD', 'daily')
+            market_trend = "bullish"
+            market_label = "BTC"
+            if btc_df is not None and len(btc_df) > 20:
+                btc_close = btc_df['close'].iloc[-1]
+                btc_20_ago = btc_df['close'].iloc[-20]
+                market_trend = "bullish" if btc_close > btc_20_ago else "bearish"
+        else:
+            spy_df = await fetch_ohlcv('SPY', 'daily')
+            market_trend = "bullish"
+            market_label = "SPY"
+            if spy_df is not None and len(spy_df) > 20:
+                spy_close = spy_df['close'].iloc[-1]
+                spy_20_ago = spy_df['close'].iloc[-20]
+                market_trend = "bullish" if spy_close > spy_20_ago else "bearish"
 
         score, _ = await calculate_quick_score(df, symbol, timeframe)
         if unusual_flow: score += 10
         if earnings_soon: score -= 15
-        if spy_trend == "bullish": score += 5
+        if market_trend == "bullish": score += 5
         else: score -= 5
         if double_bottom and double_bottom['breakout']: score += 10
         score = max(0, min(100, score))
 
         if score >= 80:
-            recommendation, rec_color, rec_action = "🟢 HIGH PROBABILITY BUY", 0x00ff00, "BUY CALLS (or stock) with confidence"
+            recommendation, rec_color, rec_action = "🟢 HIGH PROBABILITY BUY", 0x00ff00, "BUY with confidence"
             stop_loss, take_profit = current_price * 0.95, current_price * 1.10
         elif score >= 65:
             recommendation, rec_color, rec_action = "🟡 MODERATE PROBABILITY BUY", 0xffff00, "Consider BUY with reduced size"
@@ -1972,12 +1980,13 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
             recommendation, rec_color, rec_action = "⚪ NEUTRAL – WAIT FOR CONFIRMATION", 0x888888, "No clear edge. Wait for better setup."
             stop_loss, take_profit = None, None
         elif score >= 35:
-            recommendation, rec_color, rec_action = "🟠 MODERATE PROBABILITY SELL / PUTS", 0xff8800, "Consider PUTS with reduced size"
+            recommendation, rec_color, rec_action = "🟠 MODERATE PROBABILITY SELL", 0xff8800, "Consider reduced size short"
             stop_loss, take_profit = current_price * 1.07, current_price * 0.90
         else:
-            recommendation, rec_color, rec_action = "🔴 HIGH PROBABILITY SELL / AVOID", 0xff0000, "AVOID or buy PUTS"
+            recommendation, rec_color, rec_action = "🔴 HIGH PROBABILITY SELL / AVOID", 0xff0000, "AVOID or short"
             stop_loss, take_profit = current_price * 1.10, current_price * 0.85
 
+        type_label = "CRYPTO" if is_crypto else "STOCK"
         embed = discord.Embed(title=f"📊 TRADE CONFIRMATION: {symbol} ({timeframe.upper()})",
                               description=f"Current Price: **${current_price:.2f}**\n\n**{recommendation}** (Score: {score}/100)",
                               color=rec_color, timestamp=datetime.now())
@@ -2016,13 +2025,13 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         if signals['ema13_cross_above_50']: bullish.append("EMA13 ↑ EMA50")
         if signals['rsi_oversold']: bullish.append("RSI oversold")
         if unusual_flow: bullish.append("Unusual call options activity")
-        if spy_trend == "bullish": bullish.append("SPY in uptrend")
+        if market_trend == "bullish": bullish.append(f"{market_label} in uptrend")
         if double_bottom and double_bottom['breakout']: bullish.append("Double bottom breakout")
         if signals['ema5_cross_below_13']: bearish.append("EMA5 ↓ EMA13")
         if signals['ema13_cross_below_50']: bearish.append("EMA13 ↓ EMA50")
         if signals['rsi_overbought']: bearish.append("RSI overbought")
         if earnings_soon: bearish.append("Earnings in next 7 days")
-        if spy_trend == "bearish": bearish.append("SPY in downtrend")
+        if market_trend == "bearish": bearish.append(f"{market_label} in downtrend")
         if channel and channel['broken_down']: bearish.append("Channel broken down")
         if bullish:
             embed.add_field(name="🟢 BULLISH SIGNALS", value="\n".join(f"✅ {b}" for b in bullish[:8]), inline=False)
@@ -2050,11 +2059,11 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
                    f"• ADX: {adx:.1f} | RSI: {rsi:.1f}\n"
                    f"• Volume: {volume_ratio:.1f}x avg\n"
                    f"• Trend: {signals['trend']}\n"
-                   f"• Market: SPY {spy_trend.upper()}")
+                   f"• Market: {market_label} {market_trend.upper()}")
         embed.add_field(name="📈 SIGNAL SUMMARY", value=summary, inline=False)
         web_url = get_tradingview_web_link(symbol)
         embed.add_field(name="📊 TradingView", value=f"[Click here]({web_url})", inline=False)
-        embed.set_footer(text="Not financial advice. Verify with your own chart.")
+        embed.set_footer(text=f"{type_label} · Not financial advice. Verify with your own chart.")
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
@@ -2062,7 +2071,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# ANALYZE (light summary)
+# ANALYZE (light summary - stocks AND crypto)
 # ====================
 @bot.command(name='analyze')
 async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2071,9 +2080,7 @@ async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
     user_busy[ctx.author.id] = True
     try:
         symbol = normalize_symbol(ticker)
-        if '/' in symbol:
-            await ctx.send("Analyze currently only available for stocks.")
-            return
+        is_crypto = '/' in symbol
         valid_tfs = ['1h', '4h', 'daily', 'weekly']
         if timeframe not in valid_tfs:
             await ctx.send(f"Invalid timeframe. Use: {', '.join(valid_tfs)}")
@@ -2092,6 +2099,7 @@ async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
         panic = compute_panic_line(df, signals, channel)
         score, _ = await calculate_quick_score(df, symbol, timeframe)
         rating = get_score_rating(score)
+        type_label = "CRYPTO" if is_crypto else "STOCK"
         embed = discord.Embed(
             title=f"⚡ Quick Analysis: {symbol} ({timeframe.upper()})",
             description=f"Price: **${current_price:.2f}** · Score: **{score}/100** – {rating}",
@@ -2115,7 +2123,7 @@ async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
         embed.add_field(name="ADX", value=f"{adx:.1f}", inline=True)
         embed.add_field(name="RSI", value=f"{rsi:.1f}", inline=True)
         embed.add_field(name="Trend", value=structure['trend'].capitalize(), inline=True)
-        embed.set_footer(text="Use !confirm for full breakdown | !structure for chart")
+        embed.set_footer(text=f"{type_label} · Use !confirm for full breakdown | !structure for chart")
         await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
@@ -2132,9 +2140,7 @@ async def verify(ctx, ticker: str, timeframe: str = 'daily'):
     user_busy[ctx.author.id] = True
     try:
         symbol = normalize_symbol(ticker)
-        if '/' in symbol:
-            await ctx.send("Verify currently only available for stocks.")
-            return
+        is_crypto = '/' in symbol
         live_price = await get_stock_price(symbol)
         df = await fetch_ohlcv(symbol, timeframe)
         if df is None or df.empty:
@@ -2284,23 +2290,23 @@ async def help_command(ctx):
                 "All commands use the prefix `!`\n\n"
                 "**SCAN & SIGNALS**\n"
                 "`!score all [timeframe]` – Fast scan for candidates\n"
-                "`!score SYMBOL [timeframe]` – Score a single symbol\n"
+                "`!score SYMBOL [timeframe]` – Score a single symbol (stocks + crypto)\n"
                 "`!signals` – Multi-timeframe scan of entire watchlist\n"
                 "`!signal SYMBOL` – Multi-timeframe report for a single symbol\n"
                 "`!scan SYMBOL [timeframe]` – Detailed single-symbol scan (chart + EMAs + 3 questions)\n"
                 "`!scan all [timeframe]` – Detailed scan of entire watchlist\n\n"
                 "**CONFIRMATION**\n"
-                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (3 questions + channel + panic line + plan)\n"
-                "`!analyze SYMBOL [timeframe]` – Quick summary (3 questions + panic line)\n\n"
+                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (works for stocks + crypto)\n"
+                "`!analyze SYMBOL [timeframe]` – Quick summary (works for stocks + crypto)\n\n"
                 "**STRUCTURE & STRENGTH**\n"
                 "`!structure SYMBOL [timeframe]` – BOS/CHoCH analysis with chart\n"
                 "`!structure all [timeframe]` – Scan watchlist for BOS/CHoCH\n"
-                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence\n\n"
+                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence (stocks + crypto)\n\n"
                 "**OPTIONS FLOW**\n"
-                "`!flow TICKER` – Unusual options activity\n"
-                "`!scanflow` – Scan watchlist for unusual options\n\n"
+                "`!flow TICKER` – Unusual options activity (stocks only)\n"
+                "`!scanflow` – Scan watchlist for unusual options (stocks only)\n\n"
                 "**EVENTS & VERIFY**\n"
-                "`!upcoming TICKER` – Earnings, dividends, splits, expected move\n"
+                "`!upcoming TICKER` – Earnings, dividends, splits, expected move (stocks only)\n"
                 "`!verify SYMBOL [timeframe]` – Cross-check live price vs bot\n\n"
                 "**BACKTESTING**\n"
                 "`!backtest SYMBOL [days=365]` – EMA crossover backtest\n\n"
@@ -2313,7 +2319,8 @@ async def help_command(ctx):
                 "`!stopscan` / `!cancel` – Stop ongoing scan\n"
                 "`!help` – This message\n\n"
                 "**TIMEFRAMES:** 5min, 15min, 30min, 1h, 4h, daily, weekly (default = daily)\n\n"
-                "💡 **Moe-style flow:** `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`"
+                "💡 **Moe-style flow:** `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`\n\n"
+                "🪙 **Crypto:** use `BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `PEPE`, `LINK` — auto-converts to `BTC/USD` etc."
             ),
             color=0x3498db
         )
