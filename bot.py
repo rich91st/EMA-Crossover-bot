@@ -41,6 +41,7 @@ FRED_API_KEY = os.getenv('FRED_API_KEY')
 client = motor.motor_asyncio.AsyncIOMotorClient(MONGODB_URI)
 db = client['trading_bot']
 watchlist_collection = db['watchlist']
+holdings_collection = db['holdings']
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -302,7 +303,6 @@ async def fetch_ohlcv(symbol, timeframe):
     return df
 
 async def fetch_fred_series(series_id, limit=1):
-    """Fetch latest value from FRED API"""
     if not FRED_API_KEY:
         return None
     url = f"https://api.stlouisfed.org/fred/series/observations"
@@ -324,7 +324,6 @@ async def fetch_fred_series(series_id, limit=1):
                 obs = data.get('observations', [])
                 if not obs:
                     return None
-                # Return list of (date, value) for valid numeric values
                 results = []
                 for o in obs:
                     try:
@@ -338,7 +337,6 @@ async def fetch_fred_series(series_id, limit=1):
         return None
 
 async def fetch_market_regime():
-    """Fetch all tripwire data and compute regime"""
     regime = {
         'junk_spread': None,
         'junk_spread_status': 'unknown',
@@ -354,8 +352,6 @@ async def fetch_market_regime():
         'flashing_count': 0,
         'signs': []
     }
-
-    # 1. Junk bond spread (FRED: BAMLH0A0HYM2, in percent)
     junk_data = await fetch_fred_series('BAMLH0A0HYM2', limit=5)
     if junk_data:
         latest_spread = junk_data[0][1]
@@ -367,8 +363,6 @@ async def fetch_market_regime():
             regime['junk_spread_status'] = 'WATCH'
         else:
             regime['junk_spread_status'] = 'CALM'
-
-    # 2. 10Y Treasury yield (yfinance ^TNX)
     try:
         tnx = yf.Ticker('^TNX')
         hist = tnx.history(period='5d')
@@ -384,8 +378,6 @@ async def fetch_market_regime():
                 regime['treasury_10y_status'] = 'CALM'
     except Exception as e:
         print(f"10Y Treasury fetch failed: {e}")
-
-    # 3. VIX
     try:
         vix = yf.Ticker('^VIX')
         hist = vix.history(period='5d')
@@ -400,11 +392,7 @@ async def fetch_market_regime():
                 regime['vix_status'] = 'CALM'
     except Exception as e:
         print(f"VIX fetch failed: {e}")
-
-    # 4. Private credit (manual — always "manual")
     regime['private_credit'] = 'MANUAL (check end of March)'
-
-    # Compute regime based on tripwires
     if regime['tripwires_tripped'] >= 2:
         regime['regime'] = 'CRASH-READY'
         regime['regime_color'] = 0xff0000
@@ -414,8 +402,6 @@ async def fetch_market_regime():
     elif regime['junk_spread'] is not None:
         regime['regime'] = 'BOOM-READY'
         regime['regime_color'] = 0x00ff00
-
-    # 5-sign checklist (Moe's latest video)
     signs = [
         {'name': 'Something new (AI)', 'status': 'FLASHING', 'detail': 'AI debt $1.1T, $1T bank exposure'},
         {'name': 'Prices stretched', 'status': 'FLASHING', 'detail': 'CAPE 38, Buffett 210%, top10 39%'},
@@ -425,7 +411,6 @@ async def fetch_market_regime():
     ]
     regime['signs'] = signs
     regime['flashing_count'] = sum(1 for s in signs if s['status'] == 'FLASHING')
-
     return regime
 
 async def fetch_analyst_ratings(symbol, limit=3):
@@ -660,7 +645,8 @@ def detect_double_bottom(df, lookback=60):
     price = df['close'].iloc[-1]
     breakout = price > neckline
     return {'first_low': l1, 'second_low': l2, 'neckline': neckline,
-            'breakout': breakout, 'near_second_low': abs(price - l2) / l2 < 0.03}
+            'breakout': breakout, 'near_second_low': abs(price - l2) / l2 < 0.03,
+            'low1_date': recent.index[i1], 'low2_date': recent.index[i2]}
 
 # ====================
 # CLOSE VS WICK
@@ -675,6 +661,104 @@ def is_candle_closed(df):
         return last_date < datetime.now().date()
     except Exception:
         return True
+
+# ====================
+# SELL SIGNALS (NEW)
+# ====================
+def get_sell_signal(df, signals):
+    """Returns SELL_NOW, SELL_REDUCE, or HOLD"""
+    current_price = signals['price']
+    ema13 = signals['ema13']
+    ema50 = signals['ema50']
+    rsi = signals['rsi']
+    structure = analyze_structure(df)
+    channel = detect_channel(df)
+
+    # SELL NOW conditions
+    sell_now = False
+    if structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'down':
+        sell_now = True
+    if structure['last_event'] == 'BOS' and structure['last_event_direction'] == 'down':
+        sell_now = True
+    if not pd.isna(ema50) and current_price < ema50:
+        sell_now = True
+    if rsi < 40:
+        sell_now = True
+
+    if sell_now:
+        return 'SELL_NOW', 0xff0000
+
+    # SELL REDUCE conditions
+    sell_reduce = False
+    if signals['ema5_cross_below_13']:
+        sell_reduce = True
+    if signals['ema13_cross_below_50']:
+        sell_reduce = True
+    if rsi > 75:
+        sell_reduce = True
+    if channel and channel['position'] >= 0.67:
+        sell_reduce = True
+
+    if sell_reduce:
+        return 'SELL_REDUCE', 0xff8800
+
+    # HOLD
+    return 'HOLD', 0x00ff00
+
+# ====================
+# 8-TEST 2027 FORECAST (NEW)
+# ====================
+def get_forecast_tests():
+    return [
+        {'name': 'Reset', 'status': 'GREEN', 'detail': 'Double bottom formed, 6 days up 7%'},
+        {'name': 'Profits', 'status': 'GREEN', 'detail': '$273 → $367 → $428 → $499 (2028)'},
+        {'name': 'Price', 'status': 'GREEN', 'detail': 'Forward P/E $17 (below 5yr avg 19.7)'},
+        {'name': 'Calendar', 'status': 'GREEN', 'detail': 'Year 3 avg +17.2% — best of cycle'},
+        {'name': 'AI money', 'status': 'GREEN', 'detail': '$470B → $870B → $1.3T earmarked'},
+        {'name': 'Cash', 'status': 'GREEN', 'detail': 'Money market $8T record ($3.11T retail)'},
+        {'name': 'Rates', 'status': 'YELLOW', 'detail': '5% yields OK (26/35 up), but year after Fed raises = 12.4% avg'},
+        {'name': 'Big years', 'status': 'GREEN', 'detail': '22/76 years up 20%+, 56/76 up — Dow 60K next'},
+    ]
+
+def get_forecast_summary():
+    tests = get_forecast_tests()
+    green = sum(1 for t in tests if t['status'] == 'GREEN')
+    yellow = sum(1 for t in tests if t['status'] == 'YELLOW')
+    red = sum(1 for t in tests if t['status'] == 'RED')
+    return {'tests': tests, 'green': green, 'yellow': yellow, 'red': red,
+            'sp_target': 9250, 'current_sp': 7378, 'upside': 25.4,
+            'bear_case': 'Stifel: 7,900 then 7,000 · Goldman: 8,280 · Downside: 6,600 (-11%)'}
+
+# ====================
+# HOLDINGS FUNCTIONS (NEW)
+# ====================
+async def load_holdings(user_id):
+    try:
+        docs = await holdings_collection.find({'user_id': str(user_id)}).to_list(length=100)
+        return [{'symbol': d['symbol'], 'entry': d['entry'], 'date': d.get('date', '')} for d in docs]
+    except Exception as e:
+        print(f"Error loading holdings: {e}")
+        return []
+
+async def save_holding(user_id, symbol, entry):
+    try:
+        await holdings_collection.update_one(
+            {'user_id': str(user_id), 'symbol': symbol},
+            {'$set': {'user_id': str(user_id), 'symbol': symbol, 'entry': entry, 'date': datetime.now().isoformat()}},
+            upsert=True
+        )
+        return True
+    except Exception as e:
+        print(f"Error saving holding: {e}")
+        return False
+
+async def remove_holding(user_id, symbol):
+    try:
+        result = await holdings_collection.delete_one({'user_id': str(user_id), 'symbol': symbol})
+        return result.deleted_count > 0
+    except Exception as e:
+        print(f"Error removing holding: {e}")
+        return False
 
 # ====================
 # CHART GENERATION
@@ -726,6 +810,69 @@ def generate_chart_image(df, symbol, timeframe):
         return io.BytesIO(img_data)
     except Exception as e:
         print(f"Chart generation failed: {e}")
+        return None
+
+def generate_replay_chart(df, symbol, timeframe, setup):
+    """Generate replay chart with all annotations"""
+    if len(df) < 30:
+        return None
+    chart_data = df[['open', 'high', 'low', 'close', 'volume']].tail(60).copy()
+    chart_data.columns = ['Open', 'High', 'Low', 'Close', 'Volume']
+    mc = mpf.make_marketcolors(up='#26a69a', down='#ef5350', edge='white', wick='white', volume='in', inherit=True)
+    s = mpf.make_mpf_style(marketcolors=mc, gridstyle='--', y_on_right=False, facecolor='#1e1e1e',
+                           figcolor='#1e1e1e', gridcolor='#444444')
+    apds = []
+    chart_len = len(chart_data)
+    if not df['ema5'].tail(chart_len).isna().all():
+        apds.append(mpf.make_addplot(df['ema5'].tail(chart_len), color='#00ff00', width=2, label='EMA5'))
+    if not df['ema13'].tail(chart_len).isna().all():
+        apds.append(mpf.make_addplot(df['ema13'].tail(chart_len), color='#ffd700', width=2, label='EMA13'))
+    if not df['ema50'].tail(chart_len).isna().all():
+        apds.append(mpf.make_addplot(df['ema50'].tail(chart_len), color='#ff4444', width=2, label='EMA50'))
+    if not df['ema200'].tail(chart_len).isna().all():
+        apds.append(mpf.make_addplot(df['ema200'].tail(chart_len), color='#ff00ff', width=3, label='EMA200'))
+    try:
+        volume_all_nan = chart_data['Volume'].isna().all()
+        fig, axes = mpf.plot(chart_data, type='candle', style=s, addplot=apds, volume=not volume_all_nan,
+                             figsize=(14, 8), returnfig=True, title=f'{symbol} – {timeframe} – MOE REPLAY', tight_layout=True)
+        ax = axes[0]
+        if setup.get('channel'):
+            ch = setup['channel']
+            ax.axhline(y=ch['floor'], color='#00aaff', linestyle='--', linewidth=1.5, alpha=0.7)
+            ax.axhline(y=ch['ceiling'], color='#ff4444', linestyle='--', linewidth=1.5, alpha=0.7)
+            ax.text(chart_data.index[-1], ch['floor'], f"  Floor ${ch['floor']:.2f}", fontsize=8, color='#00aaff', va='bottom')
+            ax.text(chart_data.index[-1], ch['ceiling'], f"  Ceiling ${ch['ceiling']:.2f}", fontsize=8, color='#ff4444', va='top')
+        if setup.get('panic'):
+            p = setup['panic']
+            ax.axhline(y=p['price'], color='white', linestyle='-', linewidth=2.5, alpha=0.9)
+            ax.text(chart_data.index[-1], p['price'], f"  🛑 PANIC ${p['price']:.2f}", fontsize=9, color='white', va='bottom', weight='bold')
+        if setup.get('double_bottom'):
+            db = setup['double_bottom']
+            ax.axhline(y=db['neckline'], color='#ffff00', linestyle='--', linewidth=1.5, alpha=0.7)
+            ax.text(chart_data.index[-1], db['neckline'], f"  Neckline ${db['neckline']:.2f}", fontsize=8, color='#ffff00', va='top')
+        if setup.get('buy_point'):
+            bp = setup['buy_point']
+            ax.plot(bp['date'], bp['price'], '^', color='#00ff00', markersize=15, zorder=10)
+            ax.text(bp['date'], bp['price'], f"  BUY ${bp['price']:.2f}", fontsize=9, color='#00ff00', va='bottom', weight='bold')
+        if setup.get('targets'):
+            for t in setup['targets']:
+                ax.axhline(y=t['price'], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5, alpha=0.7)
+                ax.text(chart_data.index[-1], t['price'], f"  {t['label']} ${t['price']:.2f}", fontsize=8, color=t.get('color', '#ff8800'), va='top')
+        axes[0].tick_params(colors='white')
+        axes[0].set_facecolor('#1e1e1e')
+        if not volume_all_nan and len(axes) > 2:
+            axes[2].set_facecolor('#1e1e1e')
+            axes[2].tick_params(colors='white')
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmpfile:
+            fig.savefig(tmpfile.name, format='PNG', dpi=130, bbox_inches='tight', facecolor=s['facecolor'])
+            tmpfile.flush()
+            with open(tmpfile.name, 'rb') as f:
+                img_data = f.read()
+        os.unlink(tmpfile.name)
+        plt.close(fig)
+        return io.BytesIO(img_data)
+    except Exception as e:
+        print(f"Replay chart generation failed: {e}")
         return None
 
 # ====================
@@ -1847,7 +1994,6 @@ async def quick_score(ctx, target: str = None, timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 async def calculate_quick_score(df, symbol, timeframe):
-    """Moe-style score: 3 EMA questions + ADX + RSI + volume + channel + structure"""
     if df is None or df.empty:
         return 0, "No data"
     current_price = df['close'].iloc[-1]
@@ -2009,7 +2155,7 @@ async def scan(ctx, target: str = 'all', timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# REGIME COMMAND (NEW — Moe's 5 signs + tripwires)
+# REGIME COMMAND
 # ====================
 @bot.command(name='regime')
 async def market_regime(ctx):
@@ -2027,14 +2173,12 @@ async def market_regime(ctx):
             timestamp=datetime.now()
         )
 
-        # 5 signs
         signs_text = ""
         for i, s in enumerate(regime['signs'], 1):
             emoji = "🔴" if s['status'] == 'FLASHING' else "🟡" if s['status'] == 'WATCH' else "🟢"
             signs_text += f"{i}. {emoji} **{s['name']}** — {s['status']}\n   {s['detail']}\n\n"
         add_field_safe(embed, "📋 5-SIGN CHECKLIST", signs_text, inline=False)
 
-        # Tripwires
         tw_text = ""
         if regime['junk_spread'] is not None:
             j_emoji = "🔴" if regime['junk_spread_status'] == 'FLASHING' else "🟡" if regime['junk_spread_status'] == 'WATCH' else "🟢"
@@ -2053,7 +2197,6 @@ async def market_regime(ctx):
         tw_text += f"\n**Tripwires tripped: {regime['tripwires_tripped']} / 2 auto-checkable**"
         add_field_safe(embed, "🚨 TRIPWIRES", tw_text, inline=False)
 
-        # Moe's stance
         stance = (
             "• Not selling everything\n"
             "• Adding QNDX weekly (dollar-cost averaging)\n"
@@ -2063,7 +2206,6 @@ async def market_regime(ctx):
         )
         embed.add_field(name="📋 MOE'S CURRENT STANCE", value=stance, inline=False)
 
-        # Counter-argument
         counter = (
             "• Big tech has real profits (NVDA 55%, MSFT 40%, AAPL 27%)\n"
             "• S&P still up ~6.7% YTD\n"
@@ -2073,7 +2215,6 @@ async def market_regime(ctx):
         )
         embed.add_field(name="⚖️ COUNTER-ARGUMENT (why not to panic)", value=counter, inline=False)
 
-        # Next Fed dates
         embed.add_field(name="📅 NEXT FED DATES", value="**Jan 27** · **Mar 17** · **End of March** (private credit windows)", inline=False)
         embed.set_footer(text="Educational content only, not financial advice. Data: FRED + yfinance")
         await ctx.send(embed=embed)
@@ -2083,7 +2224,7 @@ async def market_regime(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# TRIPWIRES COMMAND (NEW — focused check)
+# TRIPWIRES COMMAND
 # ====================
 @bot.command(name='tripwires')
 async def tripwires_cmd(ctx):
@@ -2115,7 +2256,6 @@ async def tripwires_cmd(ctx):
         tw_text += "⚪ **Private credit**: MANUAL\n   Check end of March (withdrawal windows)\n"
         add_field_safe(embed, "TRIPWIRE STATUS", tw_text, inline=False)
 
-        # Crash sequence
         sequence = (
             "Rates climbing → AI debt stressed → private credit blocking\n"
             "→ junk spread > 5% → margin calls → forced selling\n\n"
@@ -2123,7 +2263,6 @@ async def tripwires_cmd(ctx):
             "If 2+ tripwires trip: reduce size, raise stops."
         )
         embed.add_field(name="⚠️ CRASH SEQUENCE (if it starts)", value=sequence, inline=False)
-
         embed.add_field(name="📅 NEXT DATES", value="Jan 27 (Fed) · Mar 17 (Fed) · End of March (private credit)", inline=False)
         embed.set_footer(text="FRED + yfinance data. Not financial advice.")
         await ctx.send(embed=embed)
@@ -2133,7 +2272,7 @@ async def tripwires_cmd(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# CONFIRM (Moe-style full breakdown - stocks AND crypto + regime)
+# CONFIRM (Moe-style full breakdown)
 # ====================
 @bot.command(name='confirm')
 async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2212,7 +2351,6 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
                 spy_20_ago = spy_df['close'].iloc[-20]
                 market_trend = "bullish" if spy_close > spy_20_ago else "bearish"
 
-        # Market regime (Moe's 5 signs + tripwires)
         regime = await fetch_market_regime()
 
         score, _ = await calculate_quick_score(df, symbol, timeframe)
@@ -2221,7 +2359,6 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         if market_trend == "bullish": score += 5
         else: score -= 5
         if double_bottom and double_bottom['breakout']: score += 10
-        # Regime modifier
         if regime['regime'] == 'CRASH-READY': score -= 15
         elif regime['regime'] == 'CAUTION': score -= 5
         score = max(0, min(100, score))
@@ -2247,7 +2384,6 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
                               description=f"Current Price: **${current_price:.2f}**\n\n**{recommendation}** (Score: {score}/100)",
                               color=rec_color, timestamp=datetime.now())
 
-        # Market regime (short version)
         regime_emoji = "🔴" if regime['regime'] == 'CRASH-READY' else "🟡" if regime['regime'] == 'CAUTION' else "🟢"
         regime_text = (
             f"{regime_emoji} **{regime['regime']}** — {regime['flashing_count']}/5 signs flashing\n"
@@ -2336,7 +2472,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         user_busy[ctx.author.id] = False
 
 # ====================
-# ANALYZE (light summary - stocks AND crypto + regime)
+# ANALYZE (light summary)
 # ====================
 @bot.command(name='analyze')
 async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2388,12 +2524,337 @@ async def analyze(ctx, ticker: str, timeframe: str = 'daily'):
         embed.add_field(name="ADX", value=f"{adx:.1f}", inline=True)
         embed.add_field(name="RSI", value=f"{rsi:.1f}", inline=True)
         embed.add_field(name="Trend", value=structure['trend'].capitalize(), inline=True)
-        # Short regime line
         regime = await fetch_market_regime()
         regime_emoji = "🔴" if regime['regime'] == 'CRASH-READY' else "🟡" if regime['regime'] == 'CAUTION' else "🟢"
         embed.add_field(name="🌍 MARKET REGIME", value=f"{regime_emoji} {regime['regime']} · {regime['flashing_count']}/5 signs flashing", inline=False)
         embed.set_footer(text=f"{type_label} · Use !confirm for full breakdown | !regime for full checklist")
         await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# NOW COMMAND (NEW — single dashboard)
+# ====================
+@bot.command(name='now')
+async def now_dashboard(ctx, timeframe: str = 'daily'):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        await ctx.send("🧭 Building your market pulse...")
+        regime = await fetch_market_regime()
+        forecast = get_forecast_summary()
+
+        # Get top 10 watchlist scores
+        watchlist = await load_watchlist()
+        symbols = watchlist['stocks'][:10] if watchlist['stocks'] else []
+        scored = []
+        for sym in symbols:
+            try:
+                df = await fetch_ohlcv(sym, timeframe)
+                if df is None or len(df) < 30:
+                    continue
+                df = calculate_indicators(df)
+                score, _ = await calculate_quick_score(df, sym, timeframe)
+                price = df['close'].iloc[-1]
+                scored.append({'symbol': sym, 'price': price, 'score': score})
+            except Exception as e:
+                print(f"Error scoring {sym}: {e}")
+        scored.sort(key=lambda x: x['score'], reverse=True)
+        high = [s for s in scored if s['score'] >= 65]
+        mid = [s for s in scored if 50 <= s['score'] < 65]
+        low = [s for s in scored if s['score'] < 50]
+
+        embed = discord.Embed(
+            title=f"🧭 MARKET PULSE — {datetime.now().strftime('%b %d, %Y')}",
+            description=f"🌍 **{regime['regime']}** · {regime['flashing_count']}/5 signs flashing · {regime['tripwires_tripped']}/2 tripwires · {forecast['green']}/8 bull tests green",
+            color=regime['regime_color'],
+            timestamp=datetime.now()
+        )
+
+        # What to do
+        if regime['regime'] == 'CRASH-READY':
+            stance = "🔴 **TRADE SMALL SIZE ONLY** — raise stops, consider cash\n• Crash sequence may be starting\n• Do NOT use margin\n• Wait for tripwires to clear"
+        elif regime['regime'] == 'CAUTION':
+            stance = "🟡 **TRADE WITH REDUCED SIZE** — keep stops tight\n• Signs are flashing, but no crash yet\n• Don't use margin\n• Be selective"
+        else:
+            stance = "🟢 **TRADE FULL SIZE** — normal rules apply\n• No tripwires tripped\n• Use normal position sizing\n• Keep stops as planned"
+        embed.add_field(name="🎯 WHAT TO DO RIGHT NOW", value=stance, inline=False)
+
+        # Watchlist
+        wl_text = ""
+        if high:
+            wl_text += "🟢 **HIGH SCORE (≥65) — ready to confirm**\n"
+            for s in high[:5]:
+                wl_text += f"   • **{s['symbol']}** — {s['score']}/100 @ ${s['price']:.2f}\n"
+            wl_text += "\n"
+        if mid:
+            wl_text += "🟡 **MID SCORE (50-64) — watch, don't buy yet**\n"
+            for s in mid[:5]:
+                wl_text += f"   • **{s['symbol']}** — {s['score']}/100 @ ${s['price']:.2f}\n"
+            wl_text += "\n"
+        if low:
+            wl_text += "🔴 **LOW SCORE (<50) — avoid**\n"
+            for s in low[:5]:
+                wl_text += f"   • **{s['symbol']}** — {s['score']}/100 @ ${s['price']:.2f}\n"
+            wl_text += "\n"
+        if not wl_text:
+            wl_text = "No watchlist symbols scored."
+        add_field_safe(embed, "👀 WATCHLIST — TOP 10", wl_text, inline=False)
+
+        # If you buy - when to sell (for HIGH score)
+        if high:
+            sell_text = ""
+            for s in high[:3]:
+                df = await fetch_ohlcv(s['symbol'], timeframe)
+                if df is None or df.empty:
+                    continue
+                df = calculate_indicators(df)
+                sig = get_signals(df)
+                ch = detect_channel(df)
+                panic = compute_panic_line(df, sig, ch)
+                price = s['price']
+                stop = panic['price'] if panic else price * 0.95
+                t1 = ch['ceiling'] if ch and ch['ceiling'] > price else price * 1.08
+                t2 = price * 1.13
+                sell_text += (f"**{s['symbol']}** — ${price:.2f}\n"
+                              f"   Buy: ${price:.2f} · Stop: ${stop:.2f} ({(stop-price)/price*100:+.1f}%)\n"
+                              f"   T1: ${t1:.2f} ({(t1-price)/price*100:+.1f}%) → sell 1/3, raise stop\n"
+                              f"   T2: ${t2:.2f} ({(t2-price)/price*100:+.1f}%) → sell 1/3, trail rest\n\n")
+            if sell_text:
+                add_field_safe(embed, "📈 IF YOU BUY — WHEN TO SELL", sell_text[:1024], inline=False)
+
+        # If you own it - sell signals
+        holdings = await load_holdings(ctx.author.id)
+        if holdings:
+            own_text = ""
+            for h in holdings:
+                try:
+                    df = await fetch_ohlcv(h['symbol'], timeframe)
+                    if df is None or df.empty:
+                        continue
+                    df = calculate_indicators(df)
+                    sig = get_signals(df)
+                    current = sig['price']
+                    entry = h['entry']
+                    pnl = (current - entry) / entry * 100
+                    sell_sig, sell_color = get_sell_signal(df, sig)
+                    if sell_sig == 'SELL_NOW':
+                        emoji = "🔴"
+                        action = "SELL NOW — exit or short"
+                    elif sell_sig == 'SELL_REDUCE':
+                        emoji = "🟡"
+                        action = "SELL/REDUCE — take partial profits, raise stop"
+                    else:
+                        emoji = "🟢"
+                        action = "HOLD — still bullish"
+                    own_text += f"{emoji} **{h['symbol']}** — entry ${entry:.2f}, now ${current:.2f} ({pnl:+.1f}%)\n   {action}\n\n"
+                except Exception as e:
+                    print(f"Error checking holding {h['symbol']}: {e}")
+            if own_text:
+                add_field_safe(embed, "🛑 IF YOU OWN IT — SELL SIGNALS", own_text[:1024], inline=False)
+
+        # Dates to watch
+        dates_text = "• **Jan 13** — inflation report (8:30 AM)\n• **Jan 27** — Fed decision (2:00 PM)\n• **Mid-Jan** — earnings season starts"
+        embed.add_field(name="⏰ WHEN TO LOOK", value=dates_text, inline=False)
+
+        # Dip warning
+        dip_text = (
+            "Every year 3 since 1951 had a drop during the year\n"
+            "(avg -8% to -11%). Every year finished flat or up.\n"
+            "If the dip comes: don't panic-sell. It's the pattern."
+        )
+        embed.add_field(name="⚠️ DIP WARNING (year 3 pattern)", value=dip_text, inline=False)
+
+        # 8-test forecast summary
+        fc_text = f"🟢 {forecast['green']} green · 🟡 {forecast['yellow']} yellow · 🔴 {forecast['red']} red\n"
+        fc_text += f"**S&P target: {forecast['sp_target']:,}** (+{forecast['upside']:.1f}%)\n"
+        fc_text += f"Bear case: {forecast['bear_case']}"
+        embed.add_field(name="📊 2027 FORECAST (8 tests)", value=fc_text, inline=False)
+
+        # How to read
+        how_text = (
+            "🟢 BOOM-READY  → trade full size, normal rules\n"
+            "🟡 CAUTION     → trade reduced size, tight stops\n"
+            "🔴 CRASH-READY → small size only, raise stops, cash\n\n"
+            "**Buy side:** Score ≥65 → run !confirm SYMBOL\n"
+            "Score 50-64 → watch, don't buy yet\n"
+            "Score <50 → avoid\n\n"
+            "**Sell side:** 🔴 SELL NOW → exit or short\n"
+            "🟡 SELL/REDUCE → take partial profits\n"
+            "🟢 HOLD → still bullish"
+        )
+        embed.add_field(name="📖 HOW TO READ THIS", value=how_text, inline=False)
+
+        embed.set_footer(text="Use !confirm SYMBOL for deep dive · !replay SYMBOL for visual example · !hold to track positions")
+        await ctx.send(embed=embed)
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# HOLD COMMAND (NEW — position tracker)
+# ====================
+@bot.command(name='hold')
+async def hold_position(ctx, action: str = None, symbol: str = None, entry: float = None):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        if not action:
+            holdings = await load_holdings(ctx.author.id)
+            if not holdings:
+                await ctx.send("📭 You have no tracked positions.\nUse `!hold add NVDA 136.84` to track a position.")
+                return
+            embed = discord.Embed(title="📋 YOUR TRACKED POSITIONS", color=0x3498db, timestamp=datetime.now())
+            text = ""
+            for h in holdings:
+                text += f"**{h['symbol']}** — entry ${h['entry']:.2f} (added {h.get('date', '')[:10]})\n"
+            embed.description = text
+            embed.set_footer(text="Use !hold add SYMBOL ENTRY | !hold remove SYMBOL | !now to see sell signals")
+            await ctx.send(embed=embed)
+            return
+
+        action = action.lower()
+        if action == 'add':
+            if not symbol or entry is None:
+                await ctx.send("Usage: `!hold add NVDA 136.84`")
+                return
+            sym = normalize_symbol(symbol.upper())
+            if await save_holding(ctx.author.id, sym, entry):
+                await ctx.send(f"✅ Added **{sym}** at ${entry:.2f} to your holdings.\nRun `!now` to see sell signals.")
+            else:
+                await ctx.send("❌ Could not save holding.")
+        elif action == 'remove':
+            if not symbol:
+                await ctx.send("Usage: `!hold remove NVDA`")
+                return
+            sym = normalize_symbol(symbol.upper())
+            if await remove_holding(ctx.author.id, sym):
+                await ctx.send(f"✅ Removed **{sym}** from your holdings.")
+            else:
+                await ctx.send(f"❌ {sym} not found in your holdings.")
+        else:
+            await ctx.send("Usage: `!hold add SYMBOL ENTRY` | `!hold remove SYMBOL` | `!hold` (list)")
+    except Exception as e:
+        await ctx.send(f"❌ Error: {str(e)}")
+    finally:
+        user_busy[ctx.author.id] = False
+
+# ====================
+# REPLAY COMMAND (NEW — visual example)
+# ====================
+@bot.command(name='replay')
+async def replay(ctx, ticker: str, timeframe: str = 'daily'):
+    if user_busy.get(ctx.author.id):
+        return
+    user_busy[ctx.author.id] = True
+    try:
+        symbol = normalize_symbol(ticker)
+        await ctx.send(f"📊 Building visual replay for **{symbol}** ({timeframe})...")
+        df = await fetch_ohlcv(symbol, timeframe)
+        if df is None or df.empty:
+            await ctx.send(f"Could not fetch data for {symbol}.")
+            return
+        df = calculate_indicators(df)
+        signals = get_signals(df)
+        channel = detect_channel(df)
+        panic = compute_panic_line(df, signals, channel)
+        double_bottom = detect_double_bottom(df)
+        structure = analyze_structure(df)
+
+        # Find most recent setup
+        setup = {}
+        if double_bottom and double_bottom['breakout']:
+            setup['type'] = 'Double Bottom Breakout'
+            setup['double_bottom'] = double_bottom
+            setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
+        elif channel and channel['position'] <= 0.33:
+            setup['type'] = 'Channel Floor Bounce'
+            setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
+        elif structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'up':
+            setup['type'] = 'CHoCH UP Reversal'
+            setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
+        else:
+            setup['type'] = 'Current Setup'
+
+        setup['channel'] = channel
+        setup['panic'] = panic
+        setup['targets'] = [
+            {'price': signals['price'] * 1.08, 'label': 'T1', 'color': '#ff8800'},
+            {'price': signals['price'] * 1.13, 'label': 'T2', 'color': '#ff4444'},
+        ]
+
+        chart_buffer = generate_replay_chart(df, symbol, timeframe, setup)
+
+        # Build text embed
+        embed = discord.Embed(
+            title=f"📊 MOE REPLAY: {symbol} ({timeframe.upper()})",
+            description=f"**Setup: {setup['type']}**",
+            color=0x3498db,
+            timestamp=datetime.now()
+        )
+
+        three_q = moe_three_questions(df, signals)
+        embed.add_field(name="🧭 THREE QUESTIONS (at entry)", value=three_q, inline=False)
+
+        if channel:
+            ch_text = (f"Floor: ${channel['floor']:.2f} (held {channel['floor_touches']}x)\n"
+                       f"Ceiling: ${channel['ceiling']:.2f} (rejected {channel['ceiling_touches']}x)\n"
+                       f"{channel['zone']}")
+            embed.add_field(name="📐 CHANNEL", value=ch_text, inline=False)
+
+        if panic:
+            embed.add_field(name="🛑 PANIC LINE",
+                            value=f"${panic['price']:.2f} ({panic['label']})\nIf daily close below → exit half, move stop to breakeven",
+                            inline=False)
+
+        if double_bottom:
+            db_text = (f"First low: ${double_bottom['first_low']:.2f}\n"
+                       f"Second low: ${double_bottom['second_low']:.2f}\n"
+                       f"Neckline: ${double_bottom['neckline']:.2f}\n"
+                       f"Breakout: {'✅ YES' if double_bottom['breakout'] else '⏳ Not yet'}")
+            embed.add_field(name="🔻 DOUBLE BOTTOM (Bullish W)", value=db_text, inline=False)
+
+        price = signals['price']
+        stop = panic['price'] if panic else price * 0.95
+        t1 = channel['ceiling'] if channel and channel['ceiling'] > price else price * 1.08
+        t2 = price * 1.13
+        plan_text = (f"BUY: ${price:.2f}\n"
+                     f"STOP: ${stop:.2f} ({(stop-price)/price*100:+.1f}%)\n"
+                     f"T1: ${t1:.2f} ({(t1-price)/price*100:+.1f}%) → sell 1/3, raise stop to entry\n"
+                     f"T2: ${t2:.2f} ({(t2-price)/price*100:+.1f}%) → sell 1/3, trail rest\n\n"
+                     f"If wrong: exit immediately. Don't hold through confirmation.")
+        embed.add_field(name="🎯 WHAT YOU WOULD HAVE DONE", value=plan_text, inline=False)
+
+        # Result
+        result_text = f"Current price: ${price:.2f}\n"
+        result_text += f"From buy point: {(price - price)/price*100:+.1f}% (entry at current price)"
+        embed.add_field(name="📈 RESULT", value=result_text, inline=False)
+
+        # What if it went wrong
+        what_if = (f"If price closed below **${stop:.2f}** (panic line):\n"
+                   f"• You'd exit at ${stop:.2f}\n"
+                   f"• Loss: {(stop-price)/price*100:+.1f}%\n"
+                   f"• The trade would be wrong — move on\n\n"
+                   f"If price reached T1 **${t1:.2f}**:\n"
+                   f"• Sell 1/3, raise stop to entry\n"
+                   f"• Lock in +{(t1-price)/price*100:.1f}% on 1/3")
+        embed.add_field(name="⚠️ WHAT IF IT WENT WRONG", value=what_if, inline=False)
+
+        embed.add_field(name="📖 HOW TO READ THIS CHART",
+                        value="🟢 Green arrow = BUY\n🔴 Red arrows = SELL (T1, T2)\n━ White line = panic line\n━ Blue = channel floor / ceiling\n▼▼ = double bottom\n══ Yellow = neckline",
+                        inline=False)
+        embed.set_footer(text="Educational example only. Not financial advice. Use !confirm for live decision.")
+        if chart_buffer:
+            file = discord.File(chart_buffer, filename='replay.png')
+            embed.set_image(url='attachment://replay.png')
+            await ctx.send(embed=embed, file=file)
+        else:
+            await ctx.send(embed=embed)
     except Exception as e:
         await ctx.send(f"❌ Error: {str(e)}")
     finally:
@@ -2557,42 +3018,42 @@ async def help_command(ctx):
             title="📚 5-13-50 Trading Bot Commands",
             description=(
                 "All commands use the prefix `!`\n\n"
+                "**⭐ START HERE**\n"
+                "`!now` – **One-command dashboard**: regime + watchlist + buy/sell signals\n"
+                "`!hold` – **Track your positions**: `!hold add NVDA 136.84` · `!hold remove NVDA` · `!hold`\n"
+                "`!replay SYMBOL [tf]` – **Visual example**: chart + buy/sell + what-if-wrong\n\n"
                 "**SCAN & SIGNALS**\n"
-                "`!score all [timeframe]` – Fast scan for candidates\n"
-                "`!score SYMBOL [timeframe]` – Score a single symbol (stocks + crypto)\n"
+                "`!score all [tf]` – Fast scan for candidates\n"
+                "`!score SYMBOL [tf]` – Score a single symbol\n"
                 "`!signals` – Multi-timeframe scan of entire watchlist\n"
                 "`!signal SYMBOL` – Multi-timeframe report for a single symbol\n"
-                "`!scan SYMBOL [timeframe]` – Detailed single-symbol scan (chart + EMAs + 3 questions)\n"
-                "`!scan all [timeframe]` – Detailed scan of entire watchlist\n\n"
+                "`!scan SYMBOL [tf]` – Detailed single-symbol scan\n"
+                "`!scan all [tf]` – Detailed scan of entire watchlist\n\n"
                 "**CONFIRMATION**\n"
-                "`!confirm SYMBOL [timeframe]` – Full Moe-style breakdown (works for stocks + crypto, includes market regime)\n"
-                "`!analyze SYMBOL [timeframe]` – Quick summary (works for stocks + crypto)\n\n"
-                "**MARKET REGIME (NEW)**\n"
+                "`!confirm SYMBOL [tf]` – Full Moe-style breakdown (stocks + crypto)\n"
+                "`!analyze SYMBOL [tf]` – Quick summary\n\n"
+                "**MARKET REGIME**\n"
                 "`!regime` – Moe's 5-sign crash checklist + tripwires + stance + counter-argument\n"
                 "`!tripwires` – Focused check on Moe's 3 tripwires\n\n"
                 "**STRUCTURE & STRENGTH**\n"
-                "`!structure SYMBOL [timeframe]` – BOS/CHoCH analysis with chart\n"
-                "`!structure all [timeframe]` – Scan watchlist for BOS/CHoCH\n"
-                "`!strength SYMBOL [timeframe]` – ADX, RSI, volume, divergence\n\n"
+                "`!structure SYMBOL [tf]` – BOS/CHoCH analysis with chart\n"
+                "`!structure all [tf]` – Scan watchlist for BOS/CHoCH\n"
+                "`!strength SYMBOL [tf]` – ADX, RSI, volume, divergence\n\n"
                 "**OPTIONS FLOW**\n"
-                "`!flow TICKER` – Unusual options activity (stocks only)\n"
-                "`!scanflow` – Scan watchlist for unusual options (stocks only)\n\n"
+                "`!flow TICKER` – Unusual options activity\n"
+                "`!scanflow` – Scan watchlist for unusual options\n\n"
                 "**EVENTS & VERIFY**\n"
-                "`!upcoming TICKER` – Earnings, dividends, splits, expected move (stocks only)\n"
-                "`!verify SYMBOL [timeframe]` – Cross-check live price vs bot\n\n"
+                "`!upcoming TICKER` – Earnings, dividends, splits, expected move\n"
+                "`!verify SYMBOL [tf]` – Cross-check live price vs bot\n\n"
                 "**BACKTESTING**\n"
                 "`!backtest SYMBOL [days=365]` – EMA crossover backtest\n\n"
                 "**WATCHLIST**\n"
-                "`!add SYMBOL` – Add to watchlist\n"
-                "`!remove SYMBOL` – Remove from watchlist\n"
-                "`!list` – Show watchlist\n\n"
+                "`!add SYMBOL` · `!remove SYMBOL` · `!list`\n\n"
                 "**UTILITY**\n"
-                "`!ping` – Test bot\n"
-                "`!stopscan` / `!cancel` – Stop ongoing scan\n"
-                "`!help` – This message\n\n"
+                "`!ping` · `!stopscan` / `!cancel` · `!help`\n\n"
                 "**TIMEFRAMES:** 5min, 15min, 30min, 1h, 4h, daily, weekly (default = daily)\n\n"
-                "💡 **Moe-style flow:** `!regime` → `!score` → `!scan SYMBOL` → `!confirm SYMBOL` → `!structure` → `!strength` → `!flow` → `!upcoming`\n\n"
-                "🪙 **Crypto:** use `BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `PEPE`, `LINK` — auto-converts to `BTC/USD` etc."
+                "💡 **Flow:** `!now` → `!confirm SYMBOL` → `!hold add SYMBOL ENTRY` → `!now` daily → `!replay SYMBOL` to study\n\n"
+                "🪙 **Crypto:** `BTC`, `ETH`, `SOL`, `XRP`, `DOGE`, `PEPE`, `LINK` — auto-converts to `BTC/USD` etc."
             ),
             color=0x3498db
         )
