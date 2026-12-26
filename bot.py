@@ -2755,10 +2755,18 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
     try:
         symbol = normalize_symbol(ticker)
         await ctx.send(f"📊 Building visual replay for **{symbol}** ({timeframe})...")
-        df = await fetch_ohlcv(symbol, timeframe)
+
+        # 1. Fetch data with timeout
+        try:
+            df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=20)
+        except asyncio.TimeoutError:
+            await ctx.send("❌ Data fetch timed out. Try again.")
+            return
         if df is None or df.empty:
             await ctx.send(f"Could not fetch data for {symbol}.")
             return
+
+        # 2. Indicators
         df = calculate_indicators(df)
         signals = get_signals(df)
         channel = detect_channel(df)
@@ -2766,20 +2774,20 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         double_bottom = detect_double_bottom(df)
         structure = analyze_structure(df)
 
-        # Find most recent setup
-        setup = {}
-        if double_bottom and double_bottom['breakout']:
+        # 3. Find setup
+        setup = {'type': 'Current Setup'}
+        if double_bottom and double_bottom.get('breakout'):
             setup['type'] = 'Double Bottom Breakout'
             setup['double_bottom'] = double_bottom
             setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
-        elif channel and channel['position'] <= 0.33:
+        elif channel and channel.get('position', 1) <= 0.33:
             setup['type'] = 'Channel Floor Bounce'
             setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
-        elif structure['last_event'] == 'CHoCH' and structure['last_event_direction'] == 'up':
+        elif structure.get('last_event') == 'CHoCH' and structure.get('last_event_direction') == 'up':
             setup['type'] = 'CHoCH UP Reversal'
             setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
         else:
-            setup['type'] = 'Current Setup'
+            setup['buy_point'] = {'date': df.index[-1], 'price': signals['price']}
 
         setup['channel'] = channel
         setup['panic'] = panic
@@ -2788,9 +2796,7 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
             {'price': signals['price'] * 1.13, 'label': 'T2', 'color': '#ff4444'},
         ]
 
-        chart_buffer = generate_replay_chart(df, symbol, timeframe, setup)
-
-        # Build text embed
+        # 4. Build text embed FIRST (before chart, so we always have output)
         embed = discord.Embed(
             title=f"📊 MOE REPLAY: {symbol} ({timeframe.upper()})",
             description=f"**Setup: {setup['type']}**",
@@ -2830,12 +2836,6 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
                      f"If wrong: exit immediately. Don't hold through confirmation.")
         embed.add_field(name="🎯 WHAT YOU WOULD HAVE DONE", value=plan_text, inline=False)
 
-        # Result
-        result_text = f"Current price: ${price:.2f}\n"
-        result_text += f"From buy point: {(price - price)/price*100:+.1f}% (entry at current price)"
-        embed.add_field(name="📈 RESULT", value=result_text, inline=False)
-
-        # What if it went wrong
         what_if = (f"If price closed below **${stop:.2f}** (panic line):\n"
                    f"• You'd exit at ${stop:.2f}\n"
                    f"• Loss: {(stop-price)/price*100:+.1f}%\n"
@@ -2849,6 +2849,20 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
                         value="🟢 Green arrow = BUY\n🔴 Red arrows = SELL (T1, T2)\n━ White line = panic line\n━ Blue = channel floor / ceiling\n▼▼ = double bottom\n══ Yellow = neckline",
                         inline=False)
         embed.set_footer(text="Educational example only. Not financial advice. Use !confirm for live decision.")
+
+        # 5. Try chart generation with timeout, but don't fail if it hangs
+        chart_buffer = None
+        try:
+            chart_buffer = await asyncio.wait_for(
+                asyncio.to_thread(generate_replay_chart, df, symbol, timeframe, setup),
+                timeout=15
+            )
+        except asyncio.TimeoutError:
+            print("Replay chart generation timed out")
+        except Exception as e:
+            print(f"Replay chart generation failed: {e}")
+
+        # 6. Send
         if chart_buffer:
             file = discord.File(chart_buffer, filename='replay.png')
             embed.set_image(url='attachment://replay.png')
