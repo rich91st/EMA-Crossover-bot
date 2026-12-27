@@ -699,14 +699,22 @@ def get_sell_signal(df, signals):
     return 'HOLD', 0x00ff00
 
 # ====================
-# REAL HISTORICAL SETUP FINDER
+# REAL HISTORICAL SETUP FINDER (NEW - for real buy price in !replay)
 # ====================
 def find_real_setup(df, signals, channel, double_bottom, structure):
+    """
+    Find the most recent REAL historical entry candle in the last 60 bars:
+      - double bottom breakout candle (close above neckline)
+      - channel floor bounce (close above 5 EMA from floor)
+      - CHoCH up candle
+    Returns dict with real buy date, real buy price, setup name, stop/targets from that bar.
+    """
     lookback_df = df.tail(60).copy()
     lookback_df = calculate_indicators(lookback_df)
     n = len(lookback_df)
     best = None
 
+    # 1) Double bottom breakout candle (most recent close > neckline)
     if double_bottom and double_bottom.get('neckline'):
         neck = double_bottom['neckline']
         for i in range(n - 1, 0, -1):
@@ -721,6 +729,7 @@ def find_real_setup(df, signals, channel, double_bottom, structure):
                 }
                 break
 
+    # 2) Channel floor bounce (close above 5 EMA after touching floor)
     if not best and channel and channel.get('floor'):
         floor = channel['floor']
         tol = (channel['ceiling'] - floor) * 0.05
@@ -738,12 +747,14 @@ def find_real_setup(df, signals, channel, double_bottom, structure):
                 }
                 break
 
+    # 3) CHoCH up candle
     if not best:
         try:
             struct_full = analyze_structure(lookback_df)
             up_events = [e for e in struct_full.get('choch_events', []) if e.get('direction') == 'up']
             if up_events:
                 ev = sorted(up_events, key=lambda x: x['date'])[-1]
+                # find candle index closest to event date
                 idx = None
                 for i in range(n - 1, -1, -1):
                     if lookback_df.index[i] >= ev['date']:
@@ -760,6 +771,7 @@ def find_real_setup(df, signals, channel, double_bottom, structure):
         except Exception:
             pass
 
+    # Fallback: most recent candle
     if not best:
         last = lookback_df.iloc[-1]
         best = {
@@ -769,6 +781,7 @@ def find_real_setup(df, signals, channel, double_bottom, structure):
             'stop': float(signals['support_20']),
         }
 
+    # Compute real result from buy price to current price
     cur = float(lookback_df['close'].iloc[-1])
     buy = best['price']
     best['result_pct'] = (cur - buy) / buy * 100 if buy else 0
@@ -887,7 +900,7 @@ def generate_chart_image(df, symbol, timeframe):
         return None
 
 def generate_replay_chart(df, symbol, timeframe, setup):
-    """Safe replay chart: same dark EMA candles + separate Floor (blue) & Ceiling (red) + Panic (white) + T1/T2 + full legend."""
+    """Safe replay chart: same dark EMA candles + horizontal lines + FULL legend labels."""
     if len(df) < 30:
         return None
     if timeframe in ['5min', '15min', '1h']:
@@ -913,68 +926,58 @@ def generate_replay_chart(df, symbol, timeframe, setup):
         fig, axes = mpf.plot(chart_data, type='candle', style=s, addplot=apds, volume=not volume_all_nan,
                              figsize=(10, 6), returnfig=True, title=f'{symbol} - {timeframe} - REPLAY', tight_layout=True)
         ax = axes[0]
-
         if setup.get('channel'):
             ch = setup['channel']
-            ax.axhline(y=ch['floor'], color='#00aaff', linestyle='--', linewidth=1.7, alpha=0.9)
-            ax.text(chart_data.index[0], ch['floor'], f" Floor ${ch['floor']:.2f}", fontsize=8, color='#00aaff', va='bottom')
-            ax.axhline(y=ch['ceiling'], color='#ff4444', linestyle='--', linewidth=1.7, alpha=0.9)
-            ax.text(chart_data.index[0], ch['ceiling'], f" Ceiling ${ch['ceiling']:.2f}", fontsize=8, color='#ff4444', va='top')
-
+            ax.axhline(y=ch['floor'], color='#00aaff', linestyle='--', linewidth=1.5, alpha=0.85)
+            ax.axhline(y=ch['ceiling'], color='#00aaff', linestyle='--', linewidth=1.5, alpha=0.85)
         if setup.get('panic'):
             ax.axhline(y=setup['panic']['price'], color='white', linestyle='-', linewidth=2.0, alpha=0.9)
-            ax.text(chart_data.index[0], setup['panic']['price'], f" PANIC ${setup['panic']['price']:.2f}", fontsize=8, color='white', va='bottom')
-
         if setup.get('targets'):
             for t in setup['targets']:
-                ax.axhline(y=t['price'], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5, alpha=0.9)
-                ax.text(chart_data.index[0], t['price'], f" {t['label']} ${t['price']:.2f}", fontsize=8, color=t.get('color', '#ff8800'), va='top')
-
+                ax.axhline(y=t['price'], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5, alpha=0.85)
         if setup.get('buy_point'):
             bp = setup['buy_point']
             try:
                 ax.plot(bp['date'], bp['price'], marker='^', color='#00ff00', markersize=12, linestyle='None', zorder=10)
             except Exception:
                 pass
-
         ax.tick_params(colors='white')
         ax.yaxis.label.set_color('white')
         ax.xaxis.label.set_color('white')
         ax.set_facecolor('#1e1e1e')
 
+        # Full legend (EMA lines from addplot + custom line/legend entries)
         handles = []
         labels = []
         if setup.get('channel'):
-            handles.append(mlines.Line2D([], [], color='#00aaff', linestyle='--', linewidth=1.7))
-            labels.append('Floor = Support / Buy zone (Blue dashed)')
-            handles.append(mlines.Line2D([], [], color='#ff4444', linestyle='--', linewidth=1.7))
-            labels.append('Ceiling = Resistance / Sell zone (Red dashed)')
+            handles.append(mlines.Line2D([], [], color='#00aaff', linestyle='--', linewidth=1.5))
+            labels.append('Channel Floor/Ceiling (Blue dashed)')
         if setup.get('panic'):
             handles.append(mlines.Line2D([], [], color='white', linestyle='-', linewidth=2.0))
-            labels.append('Panic Line = Exit if daily close below (White)')
+            labels.append('Panic Line - Exit if daily close below (White)')
         if setup.get('targets'):
             for t in setup['targets']:
                 if t.get('label') == 'T1':
-                    handles.append(mlines.Line2D([], [], color='#ff8800', linestyle=':', linewidth=1.5))
-                    labels.append('T1 = Sell 1/3 (Orange dotted)')
+                    handles.append(mlines.Line2D([], [], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5))
+                    labels.append(f"T1 - Sell 1/3 (Orange dotted)")
                 elif t.get('label') == 'T2':
-                    handles.append(mlines.Line2D([], [], color='#ff4444', linestyle=':', linewidth=1.5))
-                    labels.append('T2 = Sell 1/3 (Red dotted)')
+                    handles.append(mlines.Line2D([], [], color=t.get('color', '#ff4444'), linestyle=':', linewidth=1.5))
+                    labels.append(f"T2 - Sell 1/3 (Red dotted)")
         if setup.get('buy_point'):
             handles.append(mlines.Line2D([], [], color='#00ff00', marker='^', markersize=12, linestyle='None'))
-            labels.append('BUY trigger candle (Green triangle)')
-
+            labels.append('BUY point (Green triangle)')
+        # EMA legend entries (from addplot labels)
         handles.append(mlines.Line2D([], [], color='#00ff00', linewidth=2.0))
         labels.append('EMA5 (Green)')
         handles.append(mlines.Line2D([], [], color='#ffd700', linewidth=2.0))
         labels.append('EMA13 (Yellow)')
         handles.append(mlines.Line2D([], [], color='#ff4444', linewidth=2.0))
-        labels.append('EMA50 (Red solid)')
+        labels.append('EMA50 (Red)')
         handles.append(mlines.Line2D([], [], color='#ff00ff', linewidth=3.0))
         labels.append('EMA200 (Purple)')
 
-        ax.legend(handles, labels, loc='upper left', fontsize=7.2, facecolor='#333333',
-                  edgecolor='white', labelcolor='white', framealpha=0.92, ncol=1)
+        ax.legend(handles, labels, loc='upper left', fontsize=7.5, facecolor='#333333',
+                  edgecolor='white', labelcolor='white', framealpha=0.9, ncol=1)
 
         if not volume_all_nan and len(axes) > 2:
             axes[2].set_ylabel('Volume', color='white')
@@ -2409,7 +2412,7 @@ async def tripwires_cmd(ctx):
         user_busy[ctx.author.id] = False
 
 # ====================
-# CONFIRM (WITH CHART + CACHE FALLBACK)
+# CONFIRM (NOW WITH CHART + CACHE FALLBACK)
 # ====================
 @bot.command(name='confirm')
 async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2428,6 +2431,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
 
         await ctx.send(f"🔍 Running comprehensive trade confirmation for **{symbol}** ({timeframe})...")
 
+        # Fresh data + cache fallback
         df = None
         try:
             df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=20)
@@ -2611,6 +2615,7 @@ async def trade_confirmation(ctx, ticker: str, timeframe: str = 'daily'):
         embed.add_field(name="📊 TradingView", value=f"[Click here]({web_url})", inline=False)
         embed.set_footer(text=f"{type_label} · Not financial advice. Verify with your own chart.")
 
+        # Chart attached to !confirm (same dark EMA style)
         chart_buffer = None
         try:
             chart_buffer = await asyncio.wait_for(
@@ -2936,7 +2941,7 @@ async def hold_position(ctx, action: str = None, symbol: str = None, entry: floa
         user_busy[ctx.author.id] = False
 
 # ====================
-# REPLAY COMMAND (BULLISH + BEARISH OUTCOMES + SEPARATE FLOOR/CEILING LEGEND)
+# REPLAY COMMAND (LEGEND + REAL HISTORICAL BUY PRICE + REAL RESULT)
 # ====================
 @bot.command(name='replay')
 async def replay(ctx, ticker: str, timeframe: str = 'daily'):
@@ -3004,6 +3009,7 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         three_q = moe_three_questions(df, signals)
         embed.add_field(name="🧭 Moe's Three Questions (current)", value=three_q, inline=False)
 
+        # 🟢 BULLISH OUTCOME
         bullish_text = (
             f"**BUY:** ${buy_price:.2f} on {date_str}\n"
             f"**T1:** ${t1:.2f} ({(t1 - buy_price)/buy_price*100:+.1f}%) → sell 1/3, raise stop to entry\n"
@@ -3012,6 +3018,7 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         )
         embed.add_field(name="🟢 BULLISH OUTCOME (if it works)", value=bullish_text, inline=False)
 
+        # 🔴 BEARISH OUTCOME
         bearish_text = (
             f"**STOP / PANIC LINE:** ${stop:.2f} ({(stop - buy_price)/buy_price*100:+.1f}% from buy)\n"
             f"**If daily close below ${stop:.2f} → exit immediately.**\n"
@@ -3194,7 +3201,7 @@ async def help_command(ctx):
                 "**⭐ START HERE**\n"
                 "`!now` – **One-command dashboard**: regime + watchlist + sell signals + top pick chart\n"
                 "`!hold` – **Track your positions**: `!hold add NVDA 136.84` · `!hold remove NVDA` · `!hold`\n"
-                "`!replay SYMBOL [tf]` – **Visual example**: real historical trigger chart + bullish/bearish outcomes\n\n"
+                "`!replay SYMBOL [tf]` – **Visual example**: real historical trigger chart + buy/sell + result\n\n"
                 "**SCAN & SIGNALS**\n"
                 "`!score all [tf]` – Fast scan for candidates\n"
                 "`!score SYMBOL [tf]` – Score a single symbol\n"
