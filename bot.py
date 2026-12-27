@@ -2946,27 +2946,56 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
     try:
         symbol = normalize_symbol(ticker)
         await ctx.send(f"📊 Building replay chart for **{symbol}** ({timeframe})...")
+
+        # 1) DATA with timeout + cache fallback
         df = None
         try:
-            df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=20)
+            df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=12)
+            print(f"[replay] fetch_ohlcv done for {symbol} {timeframe}: len={0 if df is None else len(df)}")
         except asyncio.TimeoutError:
-            pass
+            print(f"[replay] fetch_ohlcv TIMEOUT for {symbol} {timeframe}")
+        except Exception as e:
+            print(f"[replay] fetch_ohlcv ERROR for {symbol} {timeframe}: {e}")
+
         if df is None or df.empty:
             cache_key = f"{symbol}_{timeframe}"
             if cache_key in data_cache:
                 df = data_cache[cache_key][0]
+                print(f"[replay] using cache for {symbol} {timeframe}: len={len(df)}")
         if df is None or df.empty:
             await ctx.send(f"Could not fetch data for {symbol}. Try again in a few minutes.")
             return
 
-        df = calculate_indicators(df)
-        signals = get_signals(df)
-        channel = detect_channel(df)
-        panic = compute_panic_line(df, signals, channel)
-        double_bottom = detect_double_bottom(df)
-        structure = analyze_structure(df)
+        # 2) ANALYSIS (fast)
+        try:
+            df = calculate_indicators(df)
+            signals = get_signals(df)
+            channel = detect_channel(df)
+            panic = compute_panic_line(df, signals, channel)
+            double_bottom = detect_double_bottom(df)
+            structure = analyze_structure(df)
+            print(f"[replay] analysis done for {symbol}")
+        except Exception as e:
+            print(f"[replay] analysis ERROR for {symbol}: {e}")
+            await ctx.send(f"❌ Analysis error for {symbol}: {e}")
+            return
 
-        real = find_real_setup(df, signals, channel, double_bottom, structure)
+        # 3) REAL SETUP
+        try:
+            real = find_real_setup(df, signals, channel, double_bottom, structure)
+            print(f"[replay] find_real_setup done for {symbol}: buy={real['price']} date={real['date']}")
+        except Exception as e:
+            print(f"[replay] find_real_setup ERROR for {symbol}: {e}")
+            last = df.iloc[-1]
+            real = {
+                'type': "Current setup (fallback)",
+                'date': df.index[-1],
+                'price': float(last['close']),
+                'stop': float(signals['support_20']),
+                'result_pct': 0.0,
+                'current_price': float(last['close']),
+            }
+
         buy_price = real['price']
         buy_date = real['date']
         stop = real['stop'] if real.get('stop') and real['stop'] < buy_price else buy_price * 0.95
@@ -2987,17 +3016,21 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
                 {'price': t2, 'label': 'T2', 'color': '#ff4444'},
             ]
         }
+
+        # 4) CHART with timeout
         chart_buffer = None
         try:
             chart_buffer = await asyncio.wait_for(
                 asyncio.to_thread(generate_replay_chart, df, symbol, timeframe, setup),
-                timeout=20
+                timeout=12
             )
+            print(f"[replay] chart generated for {symbol}: {'ok' if chart_buffer else 'None'}")
         except asyncio.TimeoutError:
-            print("Replay chart timed out")
+            print(f"[replay] chart TIMEOUT for {symbol}")
         except Exception as e:
-            print(f"Replay chart failed: {e}")
+            print(f"[replay] chart ERROR for {symbol}: {e}")
 
+        # 5) TEXT EMBED
         date_str = buy_date.strftime('%b %d, %Y') if hasattr(buy_date, 'strftime') else str(buy_date)[:10]
         embed = discord.Embed(title=f"📊 {symbol} - {timeframe.upper()} REPLAY", color=0x3498db, timestamp=datetime.now())
         embed.add_field(name="What happened", value=f"{real['type']}\nTrigger candle: {date_str}", inline=False)
@@ -3020,8 +3053,8 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
             f"If wrong: don't hold through confirmation."
         )
         embed.add_field(name="🔴 BEARISH OUTCOME (if it fails)", value=bearish_text, inline=False)
-
         embed.set_footer(text="Real historical trigger candle. Educational only. Not financial advice.")
+
         if chart_buffer:
             file = discord.File(chart_buffer, filename='replay.png')
             embed.set_image(url='attachment://replay.png')
@@ -3029,6 +3062,7 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         else:
             await ctx.send(embed=embed)
     except Exception as e:
+        print(f"[replay] OUTER ERROR: {e}")
         await ctx.send(f"❌ Error: {str(e)}")
     finally:
         user_busy[ctx.author.id] = False
