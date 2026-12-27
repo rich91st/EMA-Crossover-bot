@@ -887,7 +887,7 @@ def generate_chart_image(df, symbol, timeframe):
         return None
 
 def generate_replay_chart(df, symbol, timeframe, setup):
-    """Safe replay chart: same dark EMA candles + separate Floor (blue) & Ceiling (red) + Panic (white) + T1/T2 + full legend."""
+    """Working replay chart: dark EMA candles + blue channel line + white panic + T1/T2 + legend."""
     if len(df) < 30:
         return None
     if timeframe in ['5min', '15min', '1h']:
@@ -913,69 +913,27 @@ def generate_replay_chart(df, symbol, timeframe, setup):
         fig, axes = mpf.plot(chart_data, type='candle', style=s, addplot=apds, volume=not volume_all_nan,
                              figsize=(10, 6), returnfig=True, title=f'{symbol} - {timeframe} - REPLAY', tight_layout=True)
         ax = axes[0]
-
         if setup.get('channel'):
             ch = setup['channel']
-            ax.axhline(y=ch['floor'], color='#00aaff', linestyle='--', linewidth=1.7, alpha=0.9)
-            ax.text(chart_data.index[0], ch['floor'], f" Floor ${ch['floor']:.2f}", fontsize=8, color='#00aaff', va='bottom')
-            ax.axhline(y=ch['ceiling'], color='#ff4444', linestyle='--', linewidth=1.7, alpha=0.9)
-            ax.text(chart_data.index[0], ch['ceiling'], f" Ceiling ${ch['ceiling']:.2f}", fontsize=8, color='#ff4444', va='top')
-
+            ax.axhline(y=ch['floor'], color='#00aaff', linestyle='--', linewidth=1.5, alpha=0.85)
+            ax.axhline(y=ch['ceiling'], color='#00aaff', linestyle='--', linewidth=1.5, alpha=0.85)
         if setup.get('panic'):
             ax.axhline(y=setup['panic']['price'], color='white', linestyle='-', linewidth=2.0, alpha=0.9)
-            ax.text(chart_data.index[0], setup['panic']['price'], f" PANIC ${setup['panic']['price']:.2f}", fontsize=8, color='white', va='bottom')
-
         if setup.get('targets'):
             for t in setup['targets']:
-                ax.axhline(y=t['price'], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5, alpha=0.9)
-                ax.text(chart_data.index[0], t['price'], f" {t['label']} ${t['price']:.2f}", fontsize=8, color=t.get('color', '#ff8800'), va='top')
-
+                ax.axhline(y=t['price'], color=t.get('color', '#ff8800'), linestyle=':', linewidth=1.5, alpha=0.85)
         if setup.get('buy_point'):
             bp = setup['buy_point']
             try:
                 ax.plot(bp['date'], bp['price'], marker='^', color='#00ff00', markersize=12, linestyle='None', zorder=10)
             except Exception:
                 pass
-
         ax.tick_params(colors='white')
         ax.yaxis.label.set_color('white')
         ax.xaxis.label.set_color('white')
         ax.set_facecolor('#1e1e1e')
-
-        handles = []
-        labels = []
-        if setup.get('channel'):
-            handles.append(mlines.Line2D([], [], color='#00aaff', linestyle='--', linewidth=1.7))
-            labels.append('Floor = Support / Buy zone (Blue dashed)')
-            handles.append(mlines.Line2D([], [], color='#ff4444', linestyle='--', linewidth=1.7))
-            labels.append('Ceiling = Resistance / Sell zone (Red dashed)')
-        if setup.get('panic'):
-            handles.append(mlines.Line2D([], [], color='white', linestyle='-', linewidth=2.0))
-            labels.append('Panic Line = Exit if daily close below (White)')
-        if setup.get('targets'):
-            for t in setup['targets']:
-                if t.get('label') == 'T1':
-                    handles.append(mlines.Line2D([], [], color='#ff8800', linestyle=':', linewidth=1.5))
-                    labels.append('T1 = Sell 1/3 (Orange dotted)')
-                elif t.get('label') == 'T2':
-                    handles.append(mlines.Line2D([], [], color='#ff4444', linestyle=':', linewidth=1.5))
-                    labels.append('T2 = Sell 1/3 (Red dotted)')
-        if setup.get('buy_point'):
-            handles.append(mlines.Line2D([], [], color='#00ff00', marker='^', markersize=12, linestyle='None'))
-            labels.append('BUY trigger candle (Green triangle)')
-
-        handles.append(mlines.Line2D([], [], color='#00ff00', linewidth=2.0))
-        labels.append('EMA5 (Green)')
-        handles.append(mlines.Line2D([], [], color='#ffd700', linewidth=2.0))
-        labels.append('EMA13 (Yellow)')
-        handles.append(mlines.Line2D([], [], color='#ff4444', linewidth=2.0))
-        labels.append('EMA50 (Red solid)')
-        handles.append(mlines.Line2D([], [], color='#ff00ff', linewidth=3.0))
-        labels.append('EMA200 (Purple)')
-
-        ax.legend(handles, labels, loc='upper left', fontsize=7.2, facecolor='#333333',
-                  edgecolor='white', labelcolor='white', framealpha=0.92, ncol=1)
-
+        if apds:
+            ax.legend(loc='upper left', fontsize=8, facecolor='#333333', edgecolor='white', labelcolor='white', framealpha=0.85)
         if not volume_all_nan and len(axes) > 2:
             axes[2].set_ylabel('Volume', color='white')
             axes[2].tick_params(colors='white')
@@ -2936,7 +2894,7 @@ async def hold_position(ctx, action: str = None, symbol: str = None, entry: floa
         user_busy[ctx.author.id] = False
 
 # ====================
-# REPLAY COMMAND (BULLISH + BEARISH OUTCOMES + SEPARATE FLOOR/CEILING LEGEND)
+# REPLAY COMMAND (WORKING VERSION RESTORED)
 # ====================
 @bot.command(name='replay')
 async def replay(ctx, ticker: str, timeframe: str = 'daily'):
@@ -2946,56 +2904,27 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
     try:
         symbol = normalize_symbol(ticker)
         await ctx.send(f"📊 Building replay chart for **{symbol}** ({timeframe})...")
-
-        # 1) DATA with timeout + cache fallback
         df = None
         try:
-            df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=12)
-            print(f"[replay] fetch_ohlcv done for {symbol} {timeframe}: len={0 if df is None else len(df)}")
+            df = await asyncio.wait_for(fetch_ohlcv(symbol, timeframe), timeout=20)
         except asyncio.TimeoutError:
-            print(f"[replay] fetch_ohlcv TIMEOUT for {symbol} {timeframe}")
-        except Exception as e:
-            print(f"[replay] fetch_ohlcv ERROR for {symbol} {timeframe}: {e}")
-
+            pass
         if df is None or df.empty:
             cache_key = f"{symbol}_{timeframe}"
             if cache_key in data_cache:
                 df = data_cache[cache_key][0]
-                print(f"[replay] using cache for {symbol} {timeframe}: len={len(df)}")
         if df is None or df.empty:
             await ctx.send(f"Could not fetch data for {symbol}. Try again in a few minutes.")
             return
 
-        # 2) ANALYSIS (fast)
-        try:
-            df = calculate_indicators(df)
-            signals = get_signals(df)
-            channel = detect_channel(df)
-            panic = compute_panic_line(df, signals, channel)
-            double_bottom = detect_double_bottom(df)
-            structure = analyze_structure(df)
-            print(f"[replay] analysis done for {symbol}")
-        except Exception as e:
-            print(f"[replay] analysis ERROR for {symbol}: {e}")
-            await ctx.send(f"❌ Analysis error for {symbol}: {e}")
-            return
+        df = calculate_indicators(df)
+        signals = get_signals(df)
+        channel = detect_channel(df)
+        panic = compute_panic_line(df, signals, channel)
+        double_bottom = detect_double_bottom(df)
+        structure = analyze_structure(df)
 
-        # 3) REAL SETUP
-        try:
-            real = find_real_setup(df, signals, channel, double_bottom, structure)
-            print(f"[replay] find_real_setup done for {symbol}: buy={real['price']} date={real['date']}")
-        except Exception as e:
-            print(f"[replay] find_real_setup ERROR for {symbol}: {e}")
-            last = df.iloc[-1]
-            real = {
-                'type': "Current setup (fallback)",
-                'date': df.index[-1],
-                'price': float(last['close']),
-                'stop': float(signals['support_20']),
-                'result_pct': 0.0,
-                'current_price': float(last['close']),
-            }
-
+        real = find_real_setup(df, signals, channel, double_bottom, structure)
         buy_price = real['price']
         buy_date = real['date']
         stop = real['stop'] if real.get('stop') and real['stop'] < buy_price else buy_price * 0.95
@@ -3003,8 +2932,6 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         t2 = buy_price * 1.13
         cur_price = real['current_price']
         result_pct = real['result_pct']
-        ema50_val = signals.get('ema50')
-        ema50_note = f"${ema50_val:.2f}" if ema50_val is not None and not pd.isna(ema50_val) else "N/A"
 
         setup = {
             'channel': channel,
@@ -3016,45 +2943,32 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
                 {'price': t2, 'label': 'T2', 'color': '#ff4444'},
             ]
         }
-
-        # 4) CHART with timeout
         chart_buffer = None
         try:
             chart_buffer = await asyncio.wait_for(
                 asyncio.to_thread(generate_replay_chart, df, symbol, timeframe, setup),
-                timeout=12
+                timeout=20
             )
-            print(f"[replay] chart generated for {symbol}: {'ok' if chart_buffer else 'None'}")
         except asyncio.TimeoutError:
-            print(f"[replay] chart TIMEOUT for {symbol}")
+            print("Replay chart timed out")
         except Exception as e:
-            print(f"[replay] chart ERROR for {symbol}: {e}")
+            print(f"Replay chart failed: {e}")
 
-        # 5) TEXT EMBED
         date_str = buy_date.strftime('%b %d, %Y') if hasattr(buy_date, 'strftime') else str(buy_date)[:10]
         embed = discord.Embed(title=f"📊 {symbol} - {timeframe.upper()} REPLAY", color=0x3498db, timestamp=datetime.now())
         embed.add_field(name="What happened", value=f"{real['type']}\nTrigger candle: {date_str}", inline=False)
         three_q = moe_three_questions(df, signals)
         embed.add_field(name="🧭 Moe's Three Questions (current)", value=three_q, inline=False)
-
-        bullish_text = (
-            f"**BUY:** ${buy_price:.2f} on {date_str}\n"
-            f"**T1:** ${t1:.2f} ({(t1 - buy_price)/buy_price*100:+.1f}%) → sell 1/3, raise stop to entry\n"
-            f"**T2:** ${t2:.2f} ({(t2 - buy_price)/buy_price*100:+.1f}%) → sell 1/3, trail rest\n"
-            f"**Now:** ${cur_price:.2f} → **{result_pct:+.1f}%** since trigger candle"
-        )
-        embed.add_field(name="🟢 BULLISH OUTCOME (if it works)", value=bullish_text, inline=False)
-
-        bearish_text = (
-            f"**STOP / PANIC LINE:** ${stop:.2f} ({(stop - buy_price)/buy_price*100:+.1f}% from buy)\n"
-            f"**If daily close below ${stop:.2f} → exit immediately.**\n"
-            f"Loss if stopped: **{(stop - buy_price)/buy_price*100:+.1f}%**\n"
-            f"Trend breaks if below 50 EMA ({ema50_note})\n"
-            f"If wrong: don't hold through confirmation."
-        )
-        embed.add_field(name="🔴 BEARISH OUTCOME (if it fails)", value=bearish_text, inline=False)
+        embed.add_field(name="What you would have done (REAL trigger candle)",
+                        value=(f"**BUY:** ${buy_price:.2f} on {date_str}\n"
+                               f"**STOP:** ${stop:.2f} ({(stop - buy_price)/buy_price*100:+.1f}%)\n"
+                               f"**T1:** ${t1:.2f} ({(t1 - buy_price)/buy_price*100:+.1f}%) - sell 1/3, raise stop\n"
+                               f"**T2:** ${t2:.2f} ({(t2 - buy_price)/buy_price*100:+.1f}%) - sell 1/3, trail rest"), inline=False)
+        embed.add_field(name="Real result so far",
+                        value=f"Now: ${cur_price:.2f} → **{result_pct:+.1f}%** since trigger candle", inline=False)
+        embed.add_field(name="If wrong",
+                        value=f"Daily close below ${stop:.2f} -> exit. Loss from buy: {(stop - buy_price)/buy_price*100:+.1f}%", inline=False)
         embed.set_footer(text="Real historical trigger candle. Educational only. Not financial advice.")
-
         if chart_buffer:
             file = discord.File(chart_buffer, filename='replay.png')
             embed.set_image(url='attachment://replay.png')
@@ -3062,7 +2976,6 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         else:
             await ctx.send(embed=embed)
     except Exception as e:
-        print(f"[replay] OUTER ERROR: {e}")
         await ctx.send(f"❌ Error: {str(e)}")
     finally:
         user_busy[ctx.author.id] = False
@@ -3228,7 +3141,7 @@ async def help_command(ctx):
                 "**⭐ START HERE**\n"
                 "`!now` – **One-command dashboard**: regime + watchlist + sell signals + top pick chart\n"
                 "`!hold` – **Track your positions**: `!hold add NVDA 136.84` · `!hold remove NVDA` · `!hold`\n"
-                "`!replay SYMBOL [tf]` – **Visual example**: real historical trigger chart + bullish/bearish outcomes\n\n"
+                "`!replay SYMBOL [tf]` – **Visual example**: chart + buy/sell + result\n\n"
                 "**SCAN & SIGNALS**\n"
                 "`!score all [tf]` – Fast scan for candidates\n"
                 "`!score SYMBOL [tf]` – Score a single symbol\n"
