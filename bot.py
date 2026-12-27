@@ -2979,6 +2979,8 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         t2 = buy_price * 1.13
         cur_price = real['current_price']
         result_pct = real['result_pct']
+        ema50_val = signals.get('ema50')
+        ema50_note = f"${ema50_val:.2f}" if ema50_val is not None and not pd.isna(ema50_val) else "N/A"
 
         setup = {
             'channel': channel,
@@ -3006,15 +3008,26 @@ async def replay(ctx, ticker: str, timeframe: str = 'daily'):
         embed.add_field(name="What happened", value=f"{real['type']}\nTrigger candle: {date_str}", inline=False)
         three_q = moe_three_questions(df, signals)
         embed.add_field(name="🧭 Moe's Three Questions (current)", value=three_q, inline=False)
-        embed.add_field(name="What you would have done (REAL trigger candle)",
-                        value=(f"**BUY:** ${buy_price:.2f} on {date_str}\n"
-                               f"**STOP:** ${stop:.2f} ({(stop - buy_price)/buy_price*100:+.1f}%)\n"
-                               f"**T1:** ${t1:.2f} ({(t1 - buy_price)/buy_price*100:+.1f}%) - sell 1/3, raise stop\n"
-                               f"**T2:** ${t2:.2f} ({(t2 - buy_price)/buy_price*100:+.1f}%) - sell 1/3, trail rest"), inline=False)
-        embed.add_field(name="Real result so far",
-                        value=f"Now: ${cur_price:.2f} → **{result_pct:+.1f}%** since trigger candle", inline=False)
-        embed.add_field(name="If wrong",
-                        value=f"Daily close below ${stop:.2f} -> exit. Loss from buy: {(stop - buy_price)/buy_price*100:+.1f}%", inline=False)
+
+        # 🟢 BULLISH OUTCOME
+        bullish_text = (
+            f"**BUY:** ${buy_price:.2f} on {date_str}\n"
+            f"**T1:** ${t1:.2f} ({(t1 - buy_price)/buy_price*100:+.1f}%) → sell 1/3, raise stop to entry\n"
+            f"**T2:** ${t2:.2f} ({(t2 - buy_price)/buy_price*100:+.1f}%) → sell 1/3, trail rest\n"
+            f"**Now:** ${cur_price:.2f} → **{result_pct:+.1f}%** since trigger candle"
+        )
+        embed.add_field(name="🟢 BULLISH OUTCOME (if it works)", value=bullish_text, inline=False)
+
+        # 🔴 BEARISH OUTCOME
+        bearish_text = (
+            f"**STOP / PANIC LINE:** ${stop:.2f} ({(stop - buy_price)/buy_price*100:+.1f}% from buy)\n"
+            f"**If daily close below ${stop:.2f} → exit immediately.**\n"
+            f"Loss if stopped: **{(stop - buy_price)/buy_price*100:+.1f}%**\n"
+            f"Trend breaks if below 50 EMA ({ema50_note})\n"
+            f"If wrong: don't hold through confirmation."
+        )
+        embed.add_field(name="🔴 BEARISH OUTCOME (if it fails)", value=bearish_text, inline=False)
+
         embed.set_footer(text="Real historical trigger candle. Educational only. Not financial advice.")
         if chart_buffer:
             file = discord.File(chart_buffer, filename='replay.png')
